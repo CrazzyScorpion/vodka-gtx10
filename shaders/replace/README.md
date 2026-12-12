@@ -268,6 +268,13 @@ reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
 
+A source that includes `trace_shadow_rays.hlsli` (the light shadow passes, which do not translate) is also
+compiled into `no-rt/<hash>.<stage>.dxil` with `LARP_NO_INLINE_RT` defined and `RaytracingAccelerationStructure`
+a `ByteAddressBuffer`: every ray misses and no structure view is bound. A host without inline ray queries (DXR
+tier 1.1: GTX 10 and 16 series, or `LARP_RT=0`) uses that build, with the base file's `.interface`; every other
+replacement with ray queries (its `SFI0` asks for tier 1.1) is not used there, and the translation, whose rays
+miss too, stays. When packaging a build, copy the `no-rt/` folder with the rest.
+
 ## What the log says
 
 - `shader replacements` with the folder, the usable files, those with declared structure views, those with an

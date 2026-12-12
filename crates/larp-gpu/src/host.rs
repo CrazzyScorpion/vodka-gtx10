@@ -1594,6 +1594,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    text.push_str(&crate::mesh_fallback::trail());
     tracing::error!("{text}");
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
@@ -1718,6 +1719,54 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Barycentrics fallback: without D3D12 barycentrics (Pascal and older refuse every pixel
+        // shader that reads them) the translator reads the weights and the other vertices' values
+        // from inputs a geometry stage of ours writes (`larp_shader::emit::bary_gs`), after
+        // PR 2581. `LARP_BARY_FALLBACK=1` takes that path on any card.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        let bary_forced = std::env::var_os("LARP_BARY_FALLBACK").is_some_and(|v| v == "1");
+        larp_shader::emit::set_host_barycentrics(barycentrics && !bary_forced);
+        tracing::info!(
+            barycentrics,
+            forced = bary_forced,
+            "host device: pixel shaders read barycentrics through a geometry stage: {}",
+            !barycentrics || bary_forced
+        );
+        // Mesh fallback: without mesh shaders at shader model 6.6 (Pascal and older) the
+        // translator writes mesh programs as compute, drawn through a vertex shader of ours
+        // (`pipeline::host::MeshCompute`). `LARP_MESH_COMPUTE=1` takes that path on any card.
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let mesh = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            && device
+                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+                .is_ok()
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        let mesh_forced = std::env::var_os("LARP_MESH_COMPUTE").is_some_and(|v| v == "1");
+        // With the barycentrics stand-ins a pixel shader behind a mesh program reads inputs only
+        // `mesh_vs` writes (a mesh pipeline has no stage after the mesh program to write them),
+        // so mesh programs run as compute then too.
+        let stand_ins = !barycentrics || bary_forced;
+        larp_shader::emit::set_host_mesh_shaders(mesh && !mesh_forced && !stand_ins);
+        tracing::info!(
+            mesh,
+            forced = mesh_forced,
+            stand_ins,
+            "host device: mesh programs run as compute: {}",
+            !mesh || mesh_forced || stand_ins
+        );
+        // Inline ray queries (DXR tier 1.1), or every ray of the title's walks misses
+        // (`crate::rt::inline_rt`): known before any program is translated.
+        larp_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -13931,6 +13980,8 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    /// Mesh counters reset on the logged report, not on each caption update.
+    mesh_frames: u64,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -13951,6 +14002,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            mesh_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -14019,6 +14071,7 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
+        self.mesh_frames += u64::from(self.frames);
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
@@ -14287,8 +14340,9 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{mesh}",
                 making = crate::pipeline::making(),
+                mesh = crate::mesh_fallback::counts_text(std::mem::take(&mut self.mesh_frames) as f64),
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {

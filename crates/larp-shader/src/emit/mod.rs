@@ -97,10 +97,14 @@
 //!   It binds nothing.
 
 mod alike;
+mod bary_gs;
 mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
+/// The fallbacks for hosts without mesh shaders or barycentrics.
+#[cfg(test)]
+mod fallback_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -112,6 +116,7 @@ pub mod host;
 mod interphigh;
 mod lower;
 mod made;
+pub mod mesh_vs;
 mod meshexact;
 mod own_bits;
 mod postfx;
@@ -128,8 +133,46 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
-pub use rect::rect_list_gs;
+pub use lower::{
+    host_barycentrics, host_float_bits, host_inline_rt, host_max_wave, host_nvidia, host_uses_wave32, mesh_as_compute,
+    set_host_barycentrics, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
+};
+pub use bary_gs::{bary_gs, needs_bary_gs};
+pub use mesh_vs::mesh_vs;
+pub use rect::{rect_bary_gs, rect_list_gs};
+pub use shader::{MESH_OUT_BYTES, MESH_OUT_HEADER, MeshOut, SLOT_MESH_IN, SLOT_MESH_OUT};
+
+/// A host without barycentrics (`D3D12-BARYCENTRICS-FALLBACK`): the pixel
+/// input that stands for `SV_Barycentrics` (three floats, one element per
+/// interpolation mode, semantic index 0 or 1), written by [`bary_gs`] or
+/// [`mesh_vs`].
+pub const BARY_INPUT: &str = "LARP_BARY";
+
+/// A host without barycentrics: a one-channel constant pixel input holding one
+/// channel of another vertex's value (what `attributeAtVertex` read); its
+/// semantic index says which ([`vertex_index`]).
+pub const VERTEX_INPUT: &str = "LARP_VTX";
+
+/// The semantic index of the [`VERTEX_INPUT`] that holds vertex `k` (1 or 2) of
+/// the value in register `row`, column `col`.
+pub fn vertex_index(k: u8, row: u32, col: u8) -> u32 {
+    u32::from(k) << 16 | row << 2 | u32::from(col)
+}
+
+/// [`vertex_index`] read back: (vertex, register, column).
+pub fn vertex_source(index: u32) -> (u8, u32, u8) {
+    ((index >> 16) as u8, (index >> 2) & 0x3fff, (index & 3) as u8)
+}
+
+/// The lowest of the 32 registers not in `busy`, taken (added to it); `None`
+/// when all are. The barycentrics stand-ins take the pixel inputs the title's
+/// leave free, and a system value our stages move out of their way goes
+/// there.
+fn lowest_free_row(busy: &mut Vec<u32>) -> Option<u32> {
+    let row = (0..32).find(|r| !busy.contains(r))?;
+    busy.push(row);
+    Some(row)
+}
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
@@ -348,6 +391,10 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// A mesh program lowered as compute ([`set_host_mesh_shaders`]): the
+    /// shader is `cs_6_6` and writes what its outputs would to the root UAV
+    /// [`SLOT_MESH_OUT`] in this layout; [`mesh_vs`] reads it back.
+    pub mesh_out: Option<MeshOut>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -381,6 +428,23 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Experimental indexed fallback for lane-independent mesh programs. These
+/// variants must not replace the regular translation in the shader cache.
+pub fn hybrid_mesh(container: &[u8]) -> Result<(HostShader, HostShader), ShaderError> {
+    use lower::MeshPass;
+    let mut vs = lower::with_mesh_pass(MeshPass::Vertex, || translate(container))?;
+    let mut cs = lower::with_mesh_pass(MeshPass::Indices, || translate(container))?;
+    if vs.stage != HwStage::Ms || vs.mesh_out.is_some() || !vs.root_uavs.is_empty()
+        || !cs.mesh_out.as_ref().is_some_and(|m| m.vertex_stride == 0 && m.primitive_stride == 12)
+    {
+        return Err(ShaderError::Unsupported { offset: 0, what: "incompatible indexed mesh passes" });
+    }
+    vs.stage = HwStage::Vs;
+    // Retain the console mesh stage for the binding plan, as on the full compute path.
+    cs.stage = HwStage::Ms;
+    Ok((cs, vs))
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -393,8 +457,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // form does not translate, or on a host without inline ray queries ([`host_inline_rt`]).
+    if host_inline_rt()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -452,6 +518,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        mesh_out: None,
     })
 }
 
@@ -1247,6 +1314,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        mesh_compute: matches!(native.io, crate::native::StageIo::Ms(_)) && lower::mesh_as_compute(),
     };
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
@@ -1277,6 +1345,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_out: l.mesh_out,
     };
     Ok((shader, wave_size))
 }

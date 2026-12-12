@@ -131,6 +131,20 @@ pub(crate) fn draws_by_pipeline() -> bool {
     times()
 }
 
+// On the mesh fallback the original mesh stage looks like an ordinary CS
+// followed by a VS. Group all the binds in each pass under the same key.
+// This also avoids a timestamp for every pipeline switch within a batch.
+pub(crate) const MESH_DISPATCH: &str = "mesh fallback dispatch";
+pub(crate) const MESH_DRAW: &str = "mesh fallback draw";
+pub(crate) const AFTER_MESH: &str = "after mesh fallback";
+
+#[inline(always)]
+pub(crate) fn mesh_phase(list: &HostList, phase: &'static str) {
+    if times() {
+        own(list, phase);
+    }
+}
+
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
@@ -945,6 +959,16 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // `LARP_CARD_TIMES_DUMP=<file>`: every kind, not only the heaviest forty, written over at each
+    // report (ms a frame, stretches a frame, the longest stretch in ms, the name; tab-separated),
+    // for sums by kind of work.
+    if let Some(path) = std::env::var_os("LARP_CARD_TIMES_DUMP").filter(|p| !p.is_empty()) {
+        let text: String = all
+            .iter()
+            .map(|(ms, n, longest, name)| format!("{ms:.4}\t{n:.2}\t{longest:.4}\t{name}\n"))
+            .collect();
+        let _ = std::fs::write(path, format!("frames\t{frames:.0}\n{text}"));
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();

@@ -207,7 +207,8 @@ fn off() -> bool {
                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
                 true
             }
-            "" | "hardware" => false,
+            // (`0`, `false`, `no`: the host's ray queries off, `switch_off`, not this mode)
+            "" | "hardware" | "0" | "false" | "no" => false,
             value => {
                 tracing::warn!(value, "host ray tracing: invalid LARP_RT, using hardware");
                 false
@@ -230,7 +231,9 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            // (off by the device's tier or `LARP_RT=0`: said at `inline_rt`, and no program was
+            // translated with host queries, so none is dropped)
+            if r.is_none() && larp_shader::emit::host_inline_rt() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -246,19 +249,59 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-fn make_ready() -> Option<Ready> {
-    let _zone = larp_tracy::zone!("ray tracing: set-up");
-    let host = host()?;
+/// The device's ray-tracing tier (`D3D12_RAYTRACING_TIER` as a number: 10 is 1.0), 0 where
+/// it does not say.
+fn raytracing_tier(device: &ID3D12Device) -> i32 {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    if asked.is_ok() { options.RaytracingTier.0 } else { 0 }
+}
+
+/// Whether the host runs the translated ray queries: the device has ray-tracing tier 1.1 and
+/// `LARP_RT=0` (or `false`, `no`) does not turn them off. Asked once, when the host
+/// device is made, before any program is translated (`larp_shader::emit::set_host_inline_rt`).
+/// Without them the programs keep their walks and every ray misses, so the passes that trace
+/// still run and write a defined result (no hit: unshadowed, unoccluded, the sky's light)
+/// instead of being dropped and leaving garbage (GTX 10 and 16 series, whose driver gives tier
+/// 1.0 at most). The title's structure builder stays hooked and builds nothing, as without the
+/// tier before. After larpcity/larp PR 1918.
+pub(crate) fn inline_rt(device: &ID3D12Device) -> bool {
+    let tier = raytracing_tier(device);
+    let off = switch_off();
+    let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && !off;
+    if !on {
+        tracing::warn!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            forced = off,
+            "host ray tracing: off (needs tier 1.1{}): programs keep their walks and every ray misses",
+            if off { "; LARP_RT=0" } else { "" }
+        );
+    }
+    on
+}
+
+/// Whether `LARP_RT` turns the host's ray queries off: `0`, `false` or `no`, any case
+/// ([`inline_rt`]; `larp translate` asks too). Not `off`: that is this fork's empty-TLAS mode
+/// ([`off`]), which keeps the host's ray queries and the DXR bindings.
+pub fn switch_off() -> bool {
+    std::env::var("LARP_RT").is_ok_and(|v| switch_off_value(&v))
+}
+
+fn switch_off_value(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no")
+}
+
+fn make_ready() -> Option<Ready> {
+    let _zone = larp_tracy::zone!("ray tracing: set-up");
+    let host = host()?;
+    if !larp_shader::emit::host_inline_rt() {
+        // (said when the host was made, `inline_rt`)
+        return None;
+    }
+    let tier = raytracing_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
@@ -2144,7 +2187,12 @@ pub(crate) fn walks_bound(hash: &str) {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
         said.push(hash.to_owned());
-        tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+        if larp_shader::emit::host_inline_rt() {
+            tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+        } else {
+            // (as every program that traces, on a host without inline ray queries: `inline_rt`)
+            tracing::debug!(hash, "host ray tracing: off, a program with query sites runs with its walks, every ray a miss");
+        }
     }
 }
 
@@ -2159,10 +2207,16 @@ pub(crate) fn walks_unbuilt(hash: &str) {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+            if larp_shader::emit::host_inline_rt() {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            } else {
+                // (as every program that traces, on a host without inline ray queries: its
+                // node tests miss without reading, `inline_rt`)
+                tracing::debug!(hash, "host ray tracing: off, a program runs with its walks, every ray a miss");
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -2525,6 +2579,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+        // (The copy goes behind the mesh batch's draws.)
+        state.flush_mesh_batch_for(l, crate::mesh_fallback::LAYER);
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
@@ -3275,6 +3331,8 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
     let Some(ready) = made() else { return };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+        // (The passes go behind the mesh batch's draws.)
+        state.flush_mesh_batch_for(l, crate::mesh_fallback::LAYER);
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
@@ -5791,5 +5849,23 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::switch_off_value;
+
+    /// `LARP_RT=off` stays the empty-TLAS mode (`off`), with the host's ray queries kept;
+    /// only `0`, `false` and `no` turn the queries off (the Pascal fallback's switch).
+    #[test]
+    fn off_is_the_empty_tlas_mode_not_the_queries_switch() {
+        assert!(!switch_off_value("off"));
+        assert!(!switch_off_value(" OFF "));
+        assert!(!switch_off_value("hardware"));
+        assert!(!switch_off_value(""));
+        for value in ["0", "false", "No", " FALSE "] {
+            assert!(switch_off_value(value), "{value}");
+        }
     }
 }

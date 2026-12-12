@@ -26,7 +26,7 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 enum Root {
     #[default]
     None,
@@ -36,6 +36,26 @@ enum Root {
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
+}
+
+impl Clone for Root {
+    fn clone(&self) -> Self {
+        match self {
+            Root::None => Root::None,
+            Root::Table(t) => Root::Table(*t),
+            Root::Constants(c) => Root::Constants(c.clone()),
+            Root::View(a, s) => Root::View(*a, *s),
+        }
+    }
+
+    /// Constants over constants keep their room (a pending mesh run's copy
+    /// of the title's roots, [`PendingMesh`], allocates nothing then).
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Root::Constants(mine), Root::Constants(theirs)) => mine.clone_from(theirs),
+            (mine, theirs) => *mine = theirs.clone(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -330,7 +350,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
     let mut state = Box::<State>::default();
     for heap in &heaps {
-        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        state.set_heaps(&list, &[std::ptr::from_ref(heap.as_ref()).cast()]);
         let host = heap.host().unwrap();
         assert_eq!(state.heap_buffers(&list), host.strides_gpu());
     }
@@ -371,6 +391,9 @@ pub(crate) struct State {
     heaps: [usize; 2],
     graphics: Vec<Root>,
     compute: Vec<Root>,
+    /// While a mesh program runs as compute (the mesh fallback): its root
+    /// arguments are the title's graphics ones, bound on the compute side.
+    title_side_graphics: bool,
     vertex: [VertexView; 32],
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
@@ -431,6 +454,28 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// The mesh fallback's batch (`crate::mesh_fallback`, the module comment):
+    /// the runs that wait for the batch's flush
+    /// ([`State::flush_mesh_batch_for`]; nothing of them is recorded before
+    /// it), oldest first; whether a batch is open (from its first run to its
+    /// flush, which may find no run when every bind failed);
+    /// the bytes of the buffer the batch's runs have taken, and the windows
+    /// its indirect runs have (`crate::mesh_fallback::windows`); recycled runs,
+    /// their vectors' room kept; and the host address the mesh buffer's root
+    /// arguments are bound at ([`State::bind`]): the run's being recorded, 0
+    /// for the buffer's start.
+    mesh_batch: Vec<PendingMesh>,
+    mesh_batch_open: bool,
+    mesh_batch_used: u64,
+    mesh_batch_windows: u32,
+    /// The small windows the batch's indirect runs have (`crate::mesh_fallback::Windows::small`).
+    mesh_batch_small: u32,
+    /// How many times [`State::flush_replay`] put the kept state on the list: a mesh batch's
+    /// flush, which sets each run's dynamic state for its draw, learns from it that the list
+    /// holds what `self` holds again.
+    set_agains: u32,
+    mesh_pool: Vec<PendingMesh>,
+    mesh_slot_va: u64,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -1193,7 +1238,9 @@ impl Reads<'_> {
 
 /// The view table a root parameter has, as the title last bound it there:
 /// its address, what describes it, and its list if it is a transient table
-/// (a persistent table's is the state's, [`State::persistent`]).
+/// (a persistent table's is the state's, [`State::persistent`]); `fill`
+/// names the binding ([`FILLS`]): two entries with the same one hold the
+/// same table as filled, so a list built for one stands for the other.
 ///
 /// `used`: the slot was set or its list built since its list was last
 /// emptied ([`SlotTable::reuse`]): the empty at a list's end skips the
@@ -1205,6 +1252,129 @@ struct SlotTable {
     described: Described,
     used: bool,
     built: Box<Built>,
+    fill: u64,
+}
+
+/// The source of [`SlotTable::fill`]: one more at each binding that leaves a slot's list
+/// unmade (another table, or a new fill of it).
+static FILLS: AtomicU64 = AtomicU64::new(1);
+
+/// The next [`SlotTable::fill`]. Only the mesh-as-compute batch reads it
+/// ([`SlotTable::chain_from`]), so a host with mesh shaders keeps 0 and never touches the
+/// shared counter on its binds.
+fn next_fill() -> u64 {
+    if larp_shader::emit::mesh_as_compute() { FILLS.fetch_add(1, Ordering::Relaxed) } else { 0 }
+}
+
+impl SlotTable {
+    /// The list of `before`, the same slot of the run before in a mesh batch, taken for this
+    /// unmade one where it applies: as it stands for the same binding (`fill`), or as the list
+    /// to build from (`Built::prior`) for another fill of a transient table of the same layout,
+    /// as the title's next fill at the slot would build.
+    fn chain_from(&mut self, before: &SlotTable) {
+        if self.built.made || !before.built.made {
+            return;
+        }
+        if self.fill == before.fill && self.table == before.table && self.described == before.described {
+            self.built.clone_from(&before.built);
+            // (A list on the slot now: the empty at the list's end, `reuse`, sees it.)
+            self.used = true;
+        } else if let (Described::Transient(a), Described::Transient(b)) = (self.described, before.described)
+            && a == b
+            && !self.built.prior
+        {
+            self.built.clone_from(&before.built);
+            self.built.made = false;
+            self.built.prior = true;
+            self.used = true;
+        }
+    }
+}
+
+/// A mesh run as compute whose dispatch and draw wait for its batch's flush
+/// ([`State::flush_mesh_batch_for`]): what the binds of its compute program
+/// and of its draw read of the title's state as it stood at the title's
+/// dispatch, which the title may have changed since (the pipeline, held for
+/// the run: the title may release it meanwhile; the graphics root arguments
+/// and the view tables bound at them with their lists; the quad sample mask
+/// and its class; the topology; the blend factor, stencil reference, depth
+/// bounds, viewports and scissors); the byte offset of the mesh buffer its groups write at;
+/// the dispatch: `direct` groups, or with 0 the indirect record at `at` of
+/// `arguments` (`stride` apart, its count at `count` when counted); and the
+/// draw: `groups` instances of `3 * max_primitives` vertices, or with `None`
+/// the run's header as the arguments of an indirect draw. `group_bytes`:
+/// its program's bytes a group, for the sampler of indirect runs.
+#[derive(Default)]
+struct PendingMesh {
+    pipeline: usize,
+    graphics: Vec<Root>,
+    tables: Vec<SlotTable>,
+    quad_mask: Option<u64>,
+    quad_classed: Option<(usize, Quad)>,
+    topology: u32,
+    topology_set: bool,
+    blend: Option<[f32; 4]>,
+    stencil: Option<u32>,
+    depth_bounds: Option<[f32; 2]>,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
+    offset: u64,
+    indexed: bool,
+    max_primitives: u32,
+    group_bytes: u32,
+    direct: u32,
+    arguments: Option<ID3D12Resource>,
+    at: u64,
+    stride: u32,
+    count: Option<(ID3D12Resource, u64)>,
+    groups: Option<u32>,
+}
+
+/// Recycled [`PendingMesh`] kept per state while it records, at most (as
+/// many as a batch holds: a batch's runs come back to the pool at its flush).
+const MESH_POOL_MOST: usize = MESH_BATCH_MOST;
+
+/// Recycled [`PendingMesh`] a state keeps when its list is done
+/// ([`State::clear`]): the rest go.
+const MESH_POOL_IDLE: usize = 256;
+
+/// The most runs a batch holds (the buffer's room is the usual bound:
+/// `crate::mesh_fallback::footprint`).
+const MESH_BATCH_MOST: usize = 4096;
+
+impl PendingMesh {
+    /// Emptied for the pool, its vectors' room kept (the roots stay, written
+    /// over at the next push; the tables' lists are forgotten, as a list
+    /// reset forgets them); the pipeline's hold given back.
+    fn forget(&mut self) {
+        crate::pipeline::unhold(std::mem::take(&mut self.pipeline) as This);
+        self.tables.iter_mut().for_each(SlotTable::forget);
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.offset = 0;
+        self.indexed = false;
+        self.max_primitives = 0;
+        self.group_bytes = 0;
+        self.direct = 0;
+        self.arguments = None;
+        self.at = 0;
+        self.stride = 0;
+        self.count = None;
+        self.groups = None;
+    }
+}
+
+impl Drop for PendingMesh {
+    fn drop(&mut self) {
+        crate::pipeline::unhold(std::mem::take(&mut self.pipeline) as This);
+    }
 }
 
 impl SlotTable {
@@ -1221,6 +1391,7 @@ impl SlotTable {
         self.described = Described::None;
         self.used = false;
         self.built.reuse();
+        self.fill = 0;
     }
 }
 
@@ -1277,6 +1448,43 @@ impl BuiltPool {
     #[cfg(test)]
     fn bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+impl Clone for Built {
+    fn clone(&self) -> Self {
+        let mut b = Self::default();
+        b.clone_from(self);
+        b
+    }
+
+    /// A copy for a pending mesh run's table ([`PendingMesh`]): the list and
+    /// where it stands, the vectors' room kept; the build's scratch
+    /// (`before`, `before_bytes`, `found`) is not copied.
+    fn clone_from(&mut self, source: &Self) {
+        self.made = source.made;
+        self.part = source.part;
+        self.list = source.list;
+        self.live = source.live;
+        self.heap = source.heap;
+        self.writes = source.writes;
+        self.counts = source.counts;
+        self.count = source.count;
+        self.entries.clone_from(&source.entries);
+        self.owed = source.owed;
+        self.lasts_mask = source.lasts_mask;
+        self.owing.clone_from(&source.owing);
+        self.at.clone_from(&source.at);
+        self.words.clone_from(&source.words);
+        self.bytes.clone_from(&source.bytes);
+        self.chunk = source.chunk;
+        self.offset = source.offset;
+        self.prior = source.prior;
+        self.layout = source.layout;
+        self.records.clone_from(&source.records);
+        self.before.clear();
+        self.before_bytes.clear();
+        self.found.clear();
     }
 }
 
@@ -1935,6 +2143,14 @@ fn inc_drawn() {
     my_counter_shard().drawn.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A draw counted at the title's call ([`inc_drawn`]) that did not run after all: a mesh
+/// fallback run dropped at its batch's flush. Its shard may wrap below zero (another thread
+/// counted the draw): [`drawn`] sums the shards wrapping.
+#[inline]
+fn dec_drawn() {
+    my_counter_shard().drawn.fetch_sub(1, Ordering::Relaxed);
+}
+
 #[inline]
 fn inc_dispatched() {
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
@@ -1942,7 +2158,7 @@ fn inc_dispatched() {
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
+    DRAW_COUNTERS.iter().fold(0u64, |sum, s| sum.wrapping_add(s.drawn.load(Ordering::Relaxed)))
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2691,6 +2907,16 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Whether two slices of plain values (no padding) hold the same bytes:
+/// whether the title set the same viewports or scissors again.
+fn same_bytes<T: Copy>(a: &[T], b: &[T]) -> bool {
+    fn bytes<T>(s: &[T]) -> &[u8] {
+        // SAFETY: `s` is readable for its whole length, as bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
+    }
+    a.len() == b.len() && bytes(a) == bytes(b)
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
@@ -2710,6 +2936,7 @@ impl State {
             heaps,
             graphics,
             compute,
+            title_side_graphics,
             vertex,
             index,
             targets,
@@ -2735,6 +2962,14 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            mesh_batch,
+            mesh_batch_open,
+            mesh_batch_used,
+            mesh_batch_windows,
+            mesh_batch_small,
+            set_agains: _,
+            mesh_pool,
+            mesh_slot_va,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -2784,6 +3019,7 @@ impl State {
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
+        *title_side_graphics = false;
         *vertex = [VertexView::default(); 32];
         *index = IndexView::default();
         targets.reuse();
@@ -2809,6 +3045,20 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        // (A list reset forgets the batch's runs with their lists.)
+        for mut run in mesh_batch.drain(..) {
+            run.forget();
+            if mesh_pool.len() < MESH_POOL_MOST {
+                mesh_pool.push(run);
+            }
+        }
+        mesh_pool.iter_mut().for_each(PendingMesh::forget);
+        mesh_pool.truncate(MESH_POOL_IDLE);
+        *mesh_batch_open = false;
+        *mesh_batch_used = 0;
+        *mesh_batch_windows = 0;
+        *mesh_batch_small = 0;
+        *mesh_slot_va = 0;
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -3050,7 +3300,7 @@ impl State {
         }
         match crate::pipeline::quad_pipeline(self.pipeline as This) {
             // (the same geometry stage, or none, as the draw was checked for)
-            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+            Some(v) if v.rects == p.rects && v.mesh == p.mesh && v.bary == p.bary => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
@@ -3072,14 +3322,19 @@ impl State {
         }
     }
 
-    pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
+    pub(crate) fn set_heaps(&mut self, list: &HostList, heaps: &[This]) {
+        let mut set = [0usize; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                set[usize::from(samplers)] = h as usize;
             }
         }
+        // The mesh batch's draws read their tables through the heaps set so far.
+        if set != self.heaps {
+            self.flush_mesh_batch_for(list, crate::mesh_fallback::HEAPS);
+        }
+        self.heaps = set;
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -3118,8 +3373,10 @@ impl State {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            at.fill = next_fill();
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            at.fill = next_fill();
         }
         set(self.roots(compute), slot, Root::Table(handle));
     }
@@ -3204,6 +3461,13 @@ impl State {
             if idx != self.target_views.len() {
                 same = false;
             }
+        }
+        // The mesh batch's draws go into the targets set so far: flushed unless
+        // these are the same ones set again (as the title does between draws),
+        // their records as they were (the title may describe another slice or
+        // mip at the same handle).
+        if !same {
+            self.flush_mesh_batch_for(list, crate::mesh_fallback::TARGETS);
         }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
@@ -3347,6 +3611,10 @@ impl State {
         }
     }
 
+    // (The blend factor, stencil reference and depth bounds go with each pending mesh run,
+    // [`PendingMesh`], and its flush sets them for its draw: no flush for them. A null
+    // factor is kept as ones; `None` stays for "not set since the reset", zeros: a mesh
+    // batch's flush puts the title's factor back from it, `set_dynamic`.)
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         let next = factor.copied().unwrap_or([1.0; 4]);
         if !self.pending_replay && self.blend.is_some_and(|cur| f32_array_eq(&cur, &next)) {
@@ -3393,6 +3661,7 @@ impl State {
     /// Empty trailing lists and compute-only segments pay zero graphics state
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        debug_assert!(!self.mesh_batch_open, "a list is cut with a mesh batch open (the cut flushes it first)");
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -3431,6 +3700,9 @@ impl State {
             return;
         }
         self.pending_replay = false;
+        // (Counted: a mesh batch's flush, which sets each run's dynamic state for its draw,
+        // learns from it that the list holds what `self` holds again.)
+        self.set_agains = self.set_agains.wrapping_add(1);
         if self.topology_set {
             self.apply_topology(list);
         }
@@ -3628,6 +3900,29 @@ impl State {
         self.prepare_with(list, p, indexed)
     }
 
+    /// [`State::prepare_for`] for a native `DispatchMesh`, with the pipeline looked up once:
+    /// a mesh program run as compute (no mesh shaders, its graphics half `mesh` too) is
+    /// dropped, not bound for `DispatchMesh`. `dispatch_mesh` chose its path from a lookup
+    /// that can find the pipeline unmade while this one finds it made (the geometry
+    /// pipelines `make::ready` does not wait for).
+    fn prepare_native_mesh(&mut self, list: &HostList) -> bool {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if p.compute || !p.mesh {
+            once!("draw: a mesh dispatch with another kind of pipeline is dropped");
+            return false;
+        }
+        if p.mesh_compute.is_some() {
+            once!("mesh dispatch: a mesh program run as compute was made after its dispatch asked; dropped");
+            return false;
+        }
+        self.prepare_with(list, p, false)
+    }
+
     /// [`State::prepare_for`] when the caller has already resolved `p` and
     /// validated its kind (avoids repeating `is_skipped` and `host_pipeline`
     /// lookups on the indirect path).
@@ -3635,6 +3930,14 @@ impl State {
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
+        }
+        // The barycentrics stage takes triangles: points, lines and the topologies with
+        // adjacency do not draw through it.
+        // shortcut: such a draw is left out (a stage of each input kind would draw it).
+        // (A mesh pipeline run as compute draws a triangle list whatever the title set.)
+        if p.bary && !p.mesh && self.topology_set && !matches!(host_topology(self.topology), 4 | 5) {
+            once!(topology = self.topology, "barycentrics stage: a draw with no triangles is left out");
+            return false;
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
@@ -3818,7 +4121,14 @@ impl State {
         if !compute {
             self.flush_replay(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        let by_pipeline = crate::cardzones::draws_by_pipeline();
+        if by_pipeline && (self.title_side_graphics || p.mesh_compute.is_some()) {
+            crate::cardzones::own(list, if compute {
+                crate::cardzones::MESH_DISPATCH
+            } else {
+                crate::cardzones::MESH_DRAW
+            });
+        } else if compute || by_pipeline {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -4003,7 +4313,8 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        // (`roots_ref`, its fields borrowed apart from the memo's)
+                        let roots = if compute && !self.title_side_graphics { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| (s.offset(a) & 15) as u32)
                         });
@@ -4035,6 +4346,16 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == larp_shader::emit::SLOT_MESH_IN {
+                        // Ours: the slot of the mesh buffer the mesh program run as compute
+                        // wrote ([`State::mesh_slot_va`]).
+                        let Some(va) = self.mesh_buffer_va() else {
+                            return false;
+                        };
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, va) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4127,6 +4448,17 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_MESH_OUT {
+                    // Ours: the slot of the mesh buffer a mesh program run as compute writes
+                    // ([`State::mesh_slot_va`]).
+                    let Some(va) = self.mesh_buffer_va() else {
+                        once!("mesh fallback: no mesh buffer, mesh draws are dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, va) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -4796,6 +5128,8 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
+        // (A dispatch of the title's goes behind the mesh batch's draws.)
+        self.flush_mesh_batch_for(list, crate::mesh_fallback::DISPATCH);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5323,7 +5657,9 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return kind;
         };
-        let mut text = format!("{kind} {}", p.name);
+        // A pipeline with the barycentrics geometry stage (no host barycentrics) is summed
+        // apart: its first word gets `gs-`.
+        let mut text = format!("{}{kind} {}", if p.bary { "gs-" } else { "" }, p.name);
         // What it draws into (a dispatch writes through its views below).
         if !compute {
             let described = |t: usize| {
@@ -5678,7 +6014,29 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true);
+        // Without mesh shaders: the program as compute, its output drawn.
+        let fallback = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.mesh_compute.is_some());
+        if fallback.is_none() {
+            // (A mesh dispatch of the host's own kind goes behind the batch's draws.)
+            self.flush_mesh_batch_for(list, crate::mesh_fallback::DISPATCH);
+        }
+        if let Some(p) = fallback {
+            crate::mesh_fallback::count(crate::mesh_fallback::DISPATCHES, 1);
+            let ran = self.mesh_as_compute(list, x, p);
+            self.queried(list, ran);
+            if ran {
+                // (A batched run is recorded at its batch's flush, before the list closes.)
+                list.note_gpu_work();
+                list.bump_indirect_epoch();
+                inc_drawn();
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
+        let ran = self.prepare_native_mesh(list);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -5710,8 +6068,626 @@ impl State {
         }
     }
 
+    /// The mesh fallback: `x` groups of a mesh pipeline on a host without mesh shaders. The mesh
+    /// program runs as compute with the title's graphics root arguments, writing each group's
+    /// outputs to the mesh buffer; the pipeline then draws them as a triangle list of
+    /// `max_primitives * 3` vertices an instance, one instance a group, through its pass-through
+    /// vertex shader. Whether it drew.
+    fn mesh_as_compute(&mut self, list: &HostList, x: u32, p: &HostPipeline) -> bool {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let Some(mc) = p.mesh_compute.as_deref() else {
+            return false;
+        };
+        // Groups past the buffer's slots (`MeshOut::groups_cap`) draw nothing.
+        if x > mc.layout.groups_cap() {
+            once!(
+                x,
+                cap = mc.layout.groups_cap(),
+                "mesh fallback: a mesh dispatch of more groups than the mesh buffer holds, the rest draw nothing"
+            );
+        }
+        let n = x.min(65_535);
+        if n == 0 {
+            return true;
+        }
+        let Some(b) = crate::mesh_fallback::buffer() else {
+            once!("mesh fallback: no mesh buffer, mesh draws are dropped");
+            return false;
+        };
+        let footprint = crate::mesh_fallback::footprint(&mc.layout, Some(n));
+        if let Some(offset) = self.mesh_batch_slot(list, p, b, footprint, false, None) {
+            // Batched: the groups dispatched into the buffer at `offset` and drawn, both at
+            // the flush.
+            let run = self.mesh_batch_push(mc, offset, Some(n.min(mc.layout.groups_cap())));
+            run.direct = n;
+            crate::mesh_fallback::note(crate::mesh_fallback::Trace::Direct {
+                name: p.name.clone(),
+                x,
+                max_primitives: mc.layout.max_primitives,
+                offset,
+            });
+            return true;
+        }
+        self.mesh_slot_va = b.va;
+        self.title_side_graphics = true;
+        let bound = self.bind(list, &mc.cs, true);
+        self.title_side_graphics = false;
+        if !bound {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("meshcs {n} {}", mc.cs.name));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| format!("meshcs {}", mc.cs.name));
+        let run = self.mesh_run(list, &b.resource, b.va, mc);
+        // SAFETY: an open list, a live buffer and the compute pipeline bound.
+        let drawn = unsafe {
+            run.direct(n, || {
+                let drawn = self.prepare_for(list, false, true);
+                #[cfg(feature = "diagnostics")]
+                if drawn {
+                    list.note_op(|| self.op_text(format!("meshdraw {}x{n}", mc.layout.max_primitives * 3), false));
+                }
+                drawn
+            })
+        };
+        if mc.indexed && drawn {
+            self.input_index = None;
+            crate::mesh_fallback::count(crate::mesh_fallback::INDEXED, 1);
+        }
+        crate::mesh_fallback::note(crate::mesh_fallback::Trace::Single(format!(
+            "{} direct x={x} max_primitives={} drawn={drawn}", p.name, mc.layout.max_primitives
+        )));
+        drawn
+    }
+
+    /// Whether the mesh run of `p` (its mesh program `mc`) goes into the batch, and the byte
+    /// offset of the mesh buffer `b` it gets for its `footprint` bytes
+    /// (`crate::mesh_fallback::footprint`), or with `indirect` and the windows
+    /// (`crate::mesh_fallback::windows`) the offset of the next window in theirs; the batch
+    /// opened for its first run and one with no room left flushed first; `None`, after the
+    /// batch's flush, for a run by itself
+    /// ([`crate::mesh_fallback::MeshRun`]): runs are not batched, the title's occlusion
+    /// queries are open on the list (they count a draw where it stands), or the pipeline stores
+    /// and `LARP_MESH_BATCH_STORES` is off (`crate::mesh_fallback::batch_stores`). An indirect
+    /// run of a program whose sampled runs stay small (`small`,
+    /// `crate::mesh_fallback::MeshSizes`) takes a small window while there is one, else a large
+    /// one; the others take large ones only.
+    fn mesh_batch_slot(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        b: &crate::mesh_fallback::MeshBuffer,
+        footprint: u64,
+        indirect: bool,
+        small: Option<&crate::mesh_fallback::MeshSizes>,
+    ) -> Option<u64> {
+        use crate::mesh_fallback as mf;
+        let queries = list.queries().open();
+        let stores = !mf::batch_stores()
+            && p.stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.stores_images || t.stores_by_address
+            });
+        if !mf::batching() || queries || stores {
+            self.flush_mesh_batch_for(list, mf::SINGLE);
+            mf::count(mf::SINGLE_RUNS, 1);
+            if mf::batching() {
+                mf::count(if queries { mf::SINGLE_QUERIES } else { mf::SINGLE_STORES }, 1);
+            }
+            return None;
+        }
+        let windows = mf::windows().filter(|_| indirect);
+        let footprint = if windows.is_some() { 0 } else { footprint.min(b.bytes) };
+        let small = windows.zip(small).is_some_and(|(w, s)| w.small > 0 && s.small(w.small_backed));
+        let flush_why = if self.mesh_batch.len() >= MESH_BATCH_MOST {
+            Some(mf::FULL)
+        } else if let Some(w) = windows {
+            let room = self.mesh_batch_windows < w.count || small && self.mesh_batch_small < w.small;
+            (!room).then_some(mf::FULL_WINDOWS)
+        } else if self.mesh_batch_used + footprint > b.bytes {
+            Some(mf::FULL_DIRECT)
+        } else {
+            None
+        };
+        if let Some(why) = flush_why {
+            self.flush_mesh_batch_for(list, why);
+        }
+        if !self.mesh_batch_open {
+            // (Nothing is recorded for the batch before its flush.)
+            self.mesh_batch_open = true;
+            self.mesh_batch_used = 0;
+            self.mesh_batch_windows = 0;
+            self.mesh_batch_small = 0;
+        }
+        if let Some(w) = windows {
+            if small && self.mesh_batch_small < w.small {
+                self.mesh_batch_small += 1;
+                mf::count(mf::SMALL_RUNS, 1);
+                return Some(w.small_offset(self.mesh_batch_small - 1));
+            }
+            self.mesh_batch_windows += 1;
+            return Some(mf::Windows::offset(self.mesh_batch_windows - 1));
+        }
+        let offset = self.mesh_batch_used;
+        self.mesh_batch_used += footprint;
+        Some(offset)
+    }
+
+    /// The compute bind of a batched run: the mesh program's root arguments (the title's
+    /// graphics ones) with the mesh buffer's root UAV at host address `va` (in the buffer or
+    /// a window). Whether it bound.
+    fn mesh_batch_bind(&mut self, list: &HostList, mc: &crate::pipeline::host::MeshCompute, va: u64) -> bool {
+        self.mesh_slot_va = va;
+        self.title_side_graphics = true;
+        let bound = self.bind(list, &mc.cs, true);
+        self.title_side_graphics = false;
+        bound
+    }
+
+    /// A batched run, kept for the flush with the state its binds read ([`PendingMesh`]):
+    /// the title's pipeline, held; its graphics roots; its view tables with their lists as
+    /// built (the title's own keep theirs, so their next bind builds from them as before);
+    /// the dynamic state its draw reads. The caller says how it dispatches.
+    fn mesh_batch_push(
+        &mut self,
+        mc: &crate::pipeline::host::MeshCompute,
+        offset: u64,
+        groups: Option<u32>,
+    ) -> &mut PendingMesh {
+        let mut run = self.mesh_pool.pop().unwrap_or_default();
+        debug_assert!(self.mesh_batch_open, "a mesh run pushed with no batch open");
+        crate::pipeline::hold(self.pipeline as This);
+        run.pipeline = self.pipeline;
+        run.graphics.clone_from(&self.graphics);
+        // (`run.tables` holds forgotten entries, their room kept.)
+        let current = &self.table_slots[0];
+        run.tables.truncate(current.len());
+        run.tables.resize_with(current.len(), SlotTable::default);
+        for (kept, now) in run.tables.iter_mut().zip(current) {
+            kept.table = now.table;
+            kept.described = now.described;
+            kept.fill = now.fill;
+            if now.built.made {
+                kept.built.clone_from(&now.built);
+            }
+        }
+        run.quad_mask = self.quad_mask;
+        run.quad_classed = self.quad_classed;
+        run.topology = self.topology;
+        run.topology_set = self.topology_set;
+        run.blend = self.blend;
+        run.stencil = self.stencil;
+        run.depth_bounds = self.depth_bounds;
+        run.viewports.clone_from(&self.viewports);
+        run.scissors.clone_from(&self.scissors);
+        run.offset = offset;
+        run.indexed = mc.indexed;
+        run.max_primitives = mc.layout.max_primitives;
+        run.group_bytes = mc.layout.group_bytes();
+        run.groups = groups;
+        self.mesh_batch.push(run);
+        self.mesh_batch.last_mut().expect("just pushed")
+    }
+
+    /// The runs given back to the pool, forgotten.
+    fn mesh_batch_recycle(&mut self, runs: Vec<PendingMesh>) {
+        for mut run in runs {
+            run.forget();
+            if self.mesh_pool.len() < MESH_POOL_MOST {
+                self.mesh_pool.push(run);
+            }
+        }
+    }
+
+    /// The host address the mesh buffer's root arguments are bound at: the run's being
+    /// recorded ([`State::mesh_slot_va`]), else the buffer's start (none without the buffer).
+    fn mesh_buffer_va(&self) -> Option<u64> {
+        if self.mesh_slot_va != 0 {
+            return Some(self.mesh_slot_va);
+        }
+        crate::mesh_fallback::buffer().map(|b| b.va)
+    }
+
+    /// The mesh batch (`crate::mesh_fallback`, the module comment), recorded: the indirect
+    /// runs' headers written all at once, then each run's compute program dispatched into its
+    /// part of the buffer, the buffer made readable once, and each run's draw; every run with
+    /// the state its binds read as it stood at the title's dispatch ([`PendingMesh`]). Then
+    /// the title's state stands again and the buffer is back in the common state. Called
+    /// before anything the batch must come before or that changes what it reads, `why`
+    /// saying what (`crate::mesh_fallback::WHY`, counted for the frame line): a draw or
+    /// dispatch of the title's, a barrier, a copy, a clear, a query, other targets, other
+    /// descriptor heaps, the list's close or cut, a pass of the layer's, a
+    /// run by itself, or the buffer full. Nothing to do with no run pending.
+    pub(crate) fn flush_mesh_batch_for(&mut self, list: &HostList, why: u8) {
+        use crate::mesh_fallback as mf;
+        self.mesh_batch_open = false;
+        let windowed = std::mem::take(&mut self.mesh_batch_windows) + std::mem::take(&mut self.mesh_batch_small);
+        if self.mesh_batch.is_empty() {
+            self.mesh_batch_used = 0;
+            return;
+        }
+        let Some(b) = mf::buffer() else {
+            // (A run is pushed with the buffer only.)
+            debug_assert!(false, "mesh runs pending with no buffer");
+            let runs = std::mem::take(&mut self.mesh_batch);
+            self.mesh_batch_recycle(runs);
+            return;
+        };
+        let used = std::mem::take(&mut self.mesh_batch_used);
+        let mut runs = std::mem::take(&mut self.mesh_batch);
+        let l = &list.list;
+        // The batch's indirect runs are in windows with them (`mesh_batch_slot`).
+        let w = mf::windows().filter(|_| windowed > 0);
+        // Pure window batches never touch the committed buffer. Keep it in COMMON.
+        let committed = (used != 0 || w.is_none()).then_some(b);
+        debug_assert!(
+            windowed as usize == runs.iter().filter(|r| r.groups.is_none()).count() || w.is_none() && windowed == 0,
+            "a batch's windows and its indirect runs differ"
+        );
+        // A run's host address: indirect ones in a window with `w`, the rest in the buffer.
+        let va = |r: &PendingMesh| match (r.groups, w) {
+            (None, Some(w)) => w.va_at(r.offset),
+            _ => b.va_at(r.offset),
+        };
+        let headers: Vec<(u64, u32, bool)> = runs.iter().filter(|r| r.groups.is_none())
+            .map(|r| (va(r), r.max_primitives, r.indexed)).collect();
+        let indexed = runs.iter().any(|r| r.indexed);
+        let indexed_signature = if indexed && !headers.is_empty() { host_signature_cloned(1, 20) } else { None };
+        let indirect = !headers.is_empty();
+        // Where an indirect run's header lies, as the arguments of its draw: its window's buffer
+        // and the offset there, else the mesh buffer at its offset.
+        let header_at = |offset: u64| match w {
+            Some(w) => w.resource_at(offset),
+            None => (&b.resource, offset),
+        };
+        let draw_signature = if indirect { host_signature_cloned(0, 16) } else { None };
+        // The title's state, back once the batch is recorded.
+        let pipeline = self.pipeline;
+        let mut graphics = std::mem::take(&mut self.graphics);
+        let mut tables = std::mem::take(&mut self.table_slots[0]);
+        let (quad_mask, quad_classed) = (self.quad_mask, self.quad_classed);
+        let (topology, topology_set) = (self.topology, self.topology_set);
+        let (blend, stencil, depth_bounds) = (self.blend, self.stencil, self.depth_bounds);
+        // Include header writes and the transition for reading in the dispatch interval.
+        crate::cardzones::mesh_phase(list, crate::cardzones::MESH_DISPATCH);
+        // SAFETY: an open list; the buffer is in the common state between batches and runs.
+        unsafe { mf::batch_begin(&list.list7, committed, w, &headers) };
+        // The dispatches. A run whose compute bind fails is not drawn.
+        let mut dispatched = vec![false; runs.len()];
+        for i in 0..runs.len() {
+            // The run's unmade lists from the run before's, as the title's own binds would have
+            // carried them from one dispatch to the next.
+            if let [.., before, run] = &mut runs[..=i] {
+                for (slot, from) in run.tables.iter_mut().zip(&before.tables) {
+                    slot.chain_from(from);
+                }
+            }
+            let (run, ran) = (&mut runs[i], &mut dispatched[i]);
+            let Some(mc) = crate::pipeline::host_pipeline(run.pipeline as This).and_then(|p| p.mesh_compute.as_deref())
+            else {
+                continue;
+            };
+            self.pipeline = run.pipeline;
+            std::mem::swap(&mut self.graphics, &mut run.graphics);
+            std::mem::swap(&mut self.table_slots[0], &mut run.tables);
+            if self.mesh_batch_bind(list, mc, va(run)) {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("meshcs {} {} at {:#x}", run.direct, mc.cs.name, run.offset));
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| format!("meshcs {}", mc.cs.name));
+                // (Only an indirect run asks for a signature: none is made for stride 0.)
+                match &run.arguments {
+                    None => {
+                        // SAFETY: an open list in a batch with the compute pipeline bound.
+                        unsafe { l.Dispatch(run.direct, 1, 1) };
+                        *ran = true;
+                    }
+                    Some(arguments) => {
+                        if let Some(signature) = host_signature_cloned(2, run.stride) {
+                            // SAFETY: as above; live buffers readable by indirect execution (they
+                            // were made so at the title's call, and nothing of the title's ran
+                            // since).
+                            unsafe {
+                                l.ExecuteIndirect(
+                                    &signature,
+                                    1,
+                                    arguments,
+                                    run.at,
+                                    run.count.as_ref().map(|c| &c.0),
+                                    run.count.as_ref().map_or(0, |c| c.1),
+                                )
+                            };
+                            *ran = true;
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut self.graphics, &mut run.graphics);
+            std::mem::swap(&mut self.table_slots[0], &mut run.tables);
+        }
+        self.mesh_slot_va = 0;
+        // SAFETY: an open list in a batch; the buffer lives as long as the process.
+        let read = unsafe { mf::batch_readable(l, committed, w, indirect, indexed) };
+        crate::cardzones::mesh_phase(list, crate::cardzones::MESH_DRAW);
+        // The draws, each with its run's dynamic state (`applied`: what the list has).
+        let mut applied = (blend, stencil, depth_bounds);
+        // The viewports and scissors on the list: the title's, until a run's differ. While a
+        // run draws, `self` holds its dynamic state, so that what puts the kept state on the
+        // list again in its binds ([`State::flush_replay`], counted) puts the run's.
+        let (mut on_viewports, mut on_scissors) = (self.viewports.clone(), self.scissors.clone());
+        let (mut title_viewports, mut title_scissors) =
+            (std::mem::take(&mut self.viewports), std::mem::take(&mut self.scissors));
+        let mut drawn = 0u64;
+        for (run, &ran) in runs.iter_mut().zip(&dispatched) {
+            self.pipeline = run.pipeline;
+            std::mem::swap(&mut self.graphics, &mut run.graphics);
+            std::mem::swap(&mut self.table_slots[0], &mut run.tables);
+            std::mem::swap(&mut self.viewports, &mut run.viewports);
+            std::mem::swap(&mut self.scissors, &mut run.scissors);
+            self.quad_mask = run.quad_mask;
+            self.quad_classed = run.quad_classed;
+            self.topology = run.topology;
+            self.topology_set = run.topology_set;
+            (self.blend, self.stencil, self.depth_bounds) = (run.blend, run.stencil, run.depth_bounds);
+            self.mesh_slot_va = va(run);
+            let agains = self.set_agains;
+            let signature = if run.indexed { &indexed_signature } else { &draw_signature };
+            let ready = ran && self.prepare_for(list, false, true) && (run.groups.is_some() || signature.is_some());
+            std::mem::swap(&mut self.viewports, &mut run.viewports);
+            std::mem::swap(&mut self.scissors, &mut run.scissors);
+            if self.set_agains != agains {
+                // The list holds the run's state now (what it does not set stays as it was).
+                on_viewports.clone_from(&run.viewports);
+                on_scissors.clone_from(&run.scissors);
+                applied = (
+                    run.blend.or(applied.0),
+                    run.stencil.or(applied.1),
+                    run.depth_bounds.or(applied.2),
+                );
+            }
+            if ready {
+                let wanted = (run.blend, run.stencil, run.depth_bounds);
+                set_dynamic(list, &mut applied, wanted);
+                // (A run before any was set leaves the list's: none to draw through anyway.)
+                if !run.viewports.is_empty() && !same_bytes(&on_viewports, &run.viewports) {
+                    viewports(list, &run.viewports);
+                    on_viewports.clone_from(&run.viewports);
+                }
+                if !run.scissors.is_empty() && !same_bytes(&on_scissors, &run.scissors) {
+                    scissors(list, &run.scissors);
+                    on_scissors.clone_from(&run.scissors);
+                }
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    self.op_text(
+                        format!("meshdraw at {:#x} {}x{:?}", run.offset, run.max_primitives * 3, run.groups),
+                        false,
+                    )
+                });
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| self.program_text("meshdraw"));
+                // SAFETY: an open list with the graphics pipeline and everything set; the
+                // buffer readable (its headers as arguments too, with `indirect`).
+                unsafe {
+                    l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    if run.indexed {
+                        let bytes = match (run.groups, w) {
+                            (Some(n), _) => u64::from(larp_shader::emit::MESH_OUT_HEADER)
+                                + u64::from(n) * u64::from(run.group_bytes),
+                            (None, Some(w)) => w.backed_at(run.offset),
+                            (None, None) => mf::SLOT_BYTES,
+                        };
+                        mf::bind_indices(l, va(run), bytes);
+                        self.input_index = None;
+                        mf::count(mf::INDEXED, 1);
+                    }
+                    match (run.groups, signature) {
+                        (Some(n), _) if run.indexed => l.DrawIndexedInstanced(run.max_primitives * 3 * n, 1, 0, 0, 0),
+                        (Some(n), _) => l.DrawInstanced(run.max_primitives * 3, n, 0, 0),
+                        (None, Some(signature)) => {
+                            let (resource, at) = header_at(run.offset);
+                            let count = mf::skip_empty().then_some(resource);
+                            let count_at = if run.indexed { at } else { at + 4 };
+                            l.ExecuteIndirect(signature, 1, resource, at, count, count_at)
+                        }
+                        (None, None) => unreachable!("checked by ready"),
+                    }
+                }
+                drawn += 1;
+            } else {
+                // (Counted as drawn at the title's dispatch.)
+                dec_drawn();
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            std::mem::swap(&mut self.graphics, &mut run.graphics);
+            std::mem::swap(&mut self.table_slots[0], &mut run.tables);
+        }
+        // The title's unmade lists from the last run's, where they are the same binding: its
+        // next bind stands on them, its next fill builds from them.
+        if let Some(last) = runs.last() {
+            for (slot, from) in tables.iter_mut().zip(&last.tables) {
+                if from.fill == slot.fill {
+                    slot.chain_from(from);
+                }
+            }
+        }
+        self.pipeline = pipeline;
+        std::mem::swap(&mut self.graphics, &mut graphics);
+        std::mem::swap(&mut self.table_slots[0], &mut tables);
+        self.quad_mask = quad_mask;
+        self.quad_classed = quad_classed;
+        self.topology = topology;
+        self.topology_set = topology_set;
+        (self.blend, self.stencil, self.depth_bounds) = (blend, stencil, depth_bounds);
+        std::mem::swap(&mut self.viewports, &mut title_viewports);
+        std::mem::swap(&mut self.scissors, &mut title_scissors);
+        self.mesh_slot_va = 0;
+        set_dynamic(list, &mut applied, (blend, stencil, depth_bounds));
+        if !self.viewports.is_empty() && !same_bytes(&on_viewports, &self.viewports) {
+            viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() && !same_bytes(&on_scissors, &self.scissors) {
+            scissors(list, &self.scissors);
+        }
+        // One batch in `SAMPLE_EVERY` with indirect runs has their group counts sampled.
+        static SAMPLED: AtomicU64 = AtomicU64::new(0);
+        let samples: Vec<mf::Sample> =
+            if indirect && SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(mf::SAMPLE_EVERY) {
+                runs.iter()
+                    .zip(&dispatched)
+                    .filter(|(r, ran)| **ran && r.groups.is_none())
+                    .map(|(r, _)| mf::Sample {
+                        indexed: r.indexed,
+                        offset: r.offset,
+                        group_bytes: r.group_bytes,
+                        limit: w.map_or(0, |w| w.backed_at(r.offset)),
+                        sizes: crate::pipeline::host_pipeline(r.pipeline as This)
+                            .and_then(|p| p.mesh_compute.as_ref().map(|mc| mc.sizes.clone())),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        // SAFETY: an open list; the buffer is in the state the draws read it in.
+        unsafe {
+            if topology_set {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(topology) as i32));
+            }
+            mf::batch_end(l, committed, w, indirect, read, &samples);
+        }
+        crate::cardzones::mesh_phase(list, crate::cardzones::AFTER_MESH);
+        // What the list's topology is now, for `apply_topology`'s skip: the title's (set just
+        // above), else unknown (the runs' triangle lists stand).
+        self.host_topology = topology_set.then(|| host_topology(topology));
+        mf::count(mf::BATCHES, 1);
+        mf::count(mf::BATCHED_RUNS, runs.len() as u64);
+        mf::count(mf::BATCH_BYTES, used);
+        mf::count_most(mf::BATCH_LARGEST, runs.len() as u64);
+        mf::count(mf::WHY_FIRST + usize::from(why), 1);
+        if drawn == 0 {
+            mf::count(mf::EMPTY_BATCHES, 1);
+        }
+        mf::note(mf::Trace::Flush { why, runs: runs.len(), drawn, used, windowed });
+        self.mesh_batch_recycle(runs);
+    }
+
+    /// The recorder of a mesh run on `list` ([`crate::mesh_fallback`]): it sets the title's
+    /// topology again after its triangle list, for the title's next draw.
+    fn mesh_run<'a>(
+        &self,
+        list: &'a HostList,
+        buffer: &'a ID3D12Resource,
+        va: u64,
+        mc: &crate::pipeline::host::MeshCompute,
+    ) -> crate::mesh_fallback::MeshRun<'a> {
+        crate::mesh_fallback::MeshRun {
+            indexed: mc.indexed,
+            list: &list.list,
+            buffer,
+            va,
+            max_primitives: mc.layout.max_primitives,
+            groups_cap: mc.layout.groups_cap(),
+            restore: self.topology_set.then(|| D3D_PRIMITIVE_TOPOLOGY(host_topology(self.topology) as i32)),
+        }
+    }
+
+    /// [`Self::mesh_as_compute`] for one indirect record: the record's `(x, y, z)` is a
+    /// dispatch's arguments as it stands (`stride` apart), so the compute pipeline runs it as
+    /// recorded; its groups raise the buffer header's instance count, and the draw reads the
+    /// header's arguments (`3 * max_primitives` vertices, one instance a group).
+    fn mesh_indirect_as_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (arguments, at, stride): (&ID3D12Resource, u64, u32),
+        count: Option<(&ID3D12Resource, u64)>,
+    ) -> bool {
+        let Some(mc) = p.mesh_compute.as_deref() else {
+            return false;
+        };
+        let draw = if mc.indexed { host_signature_cloned(1, 20) } else { host_signature_cloned(0, 16) };
+        let (Some(dispatch), Some(draw)) = (host_signature_cloned(2, stride), draw) else {
+            return false;
+        };
+        let Some(b) = crate::mesh_fallback::buffer() else {
+            once!("mesh fallback: no mesh buffer, mesh draws are dropped");
+            return false;
+        };
+        let footprint = crate::mesh_fallback::footprint(&mc.layout, None);
+        if let Some(offset) = self.mesh_batch_slot(list, p, b, footprint, true, Some(&mc.sizes)) {
+            // Batched: the run's header written with the batch's, then the record dispatched
+            // into the buffer (or its window) at `offset` and the draw (of the header's
+            // arguments), all at the flush.
+            let run = self.mesh_batch_push(mc, offset, None);
+            run.arguments = Some(arguments.clone());
+            run.at = at;
+            run.stride = stride;
+            run.count = count.map(|(c, at)| (c.clone(), at));
+            crate::mesh_fallback::count(crate::mesh_fallback::INDIRECT_RUNS, 1);
+            crate::mesh_fallback::note(crate::mesh_fallback::Trace::Indirect {
+                name: p.name.clone(),
+                at,
+                stride,
+                counted: count.is_some(),
+                max_primitives: mc.layout.max_primitives,
+                offset,
+            });
+            return true;
+        }
+        self.mesh_slot_va = b.va;
+        self.title_side_graphics = true;
+        let bound = self.bind(list, &mc.cs, true);
+        self.title_side_graphics = false;
+        if !bound {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("imeshcs {}", mc.cs.name));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| format!("imeshcs {}", mc.cs.name));
+        crate::mesh_fallback::count(crate::mesh_fallback::INDIRECT_RUNS, 1);
+        let run = self.mesh_run(list, &b.resource, b.va, mc);
+        // SAFETY: an open list, live buffers and the compute pipeline bound.
+        let drawn = unsafe {
+            run.indirect(&dispatch, &draw, (arguments, at), count, || {
+                let drawn = self.prepare_for(list, false, true);
+                #[cfg(feature = "diagnostics")]
+                if drawn {
+                    list.note_op(|| self.op_text("imeshdraw".to_owned(), false));
+                }
+                drawn
+            })
+        };
+        let Some(drawn) = drawn else {
+            once!("mesh fallback: a list without WriteBufferImmediate, the indirect mesh draw is dropped");
+            return false;
+        };
+        if mc.indexed && drawn {
+            self.input_index = None;
+            crate::mesh_fallback::count(crate::mesh_fallback::INDEXED, 1);
+        }
+        crate::mesh_fallback::note(crate::mesh_fallback::Trace::Single(format!(
+            "{} indirect at={at:#x} stride={stride} counted={} max_primitives={} drawn={drawn}",
+            p.name,
+            count.is_some(),
+            mc.layout.max_primitives
+        )));
+        drawn
+    }
+
+    /// The title's side (0 graphics, 1 compute) whose tables a bind on the host's `compute`
+    /// side reads: graphics while a mesh program runs as compute ([`State::roots_ref`]).
+    fn title_side(&self, compute: bool) -> usize {
+        usize::from(compute && !self.title_side_graphics)
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        if compute && !self.title_side_graphics {
             &self.compute
         } else {
             &self.graphics
@@ -6046,7 +7022,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
-            let described = self.table_slots[usize::from(compute)]
+            let described = self.table_slots[self.title_side(compute)]
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
@@ -6814,7 +7790,8 @@ impl State {
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {
-                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                let side = self.title_side(compute);
+                let at = &mut self.table_slots[side][usize::from(slot)];
                 at.used = true;
                 &mut at.built
             }
@@ -6839,7 +7816,10 @@ impl State {
     #[inline]
     fn built_mut_opt(&mut self, compute: bool, at: At) -> Option<&mut Built> {
         match at {
-            At::Slot(slot) => self.table_slots[usize::from(compute)].get_mut(usize::from(slot)).map(|s| &mut *s.built),
+            At::Slot(slot) => {
+                let side = self.title_side(compute);
+                self.table_slots[side].get_mut(usize::from(slot)).map(|s| &mut *s.built)
+            }
             At::Persistent(i) => {
                 let idx = i as usize;
                 if idx < PERSISTENT_FAST {
@@ -6855,7 +7835,7 @@ impl State {
     #[inline]
     fn built_ref(&self, compute: bool, at: At) -> &Built {
         match at {
-            At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => &self.table_slots[self.title_side(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
                 let idx = i as usize;
                 if idx < PERSISTENT_FAST {
@@ -7389,6 +8369,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        // (A draw of the title's goes behind the mesh batch's draws.)
+        self.flush_mesh_batch_for(list, crate::mesh_fallback::DRAW);
         let ready = self.prepare(list, false);
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
@@ -7572,6 +8554,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        // (A draw of the title's goes behind the mesh batch's draws.)
+        self.flush_mesh_batch_for(list, crate::mesh_fallback::DRAW);
         // Indexed rectangles are drawn by the rectangle geometry stage or
         // expanded directly for zero-GS vertex replacements (which take no VB/IB).
         let rect_mode = self.rect_mode();
@@ -7702,6 +8686,25 @@ impl State {
             ));
             return false;
         }
+        // The mesh fallback: the pipeline is a compute and a graphics one, not a mesh pipeline,
+        // so the title's indirect mesh dispatch runs as compute and a draw
+        // (`mesh_indirect_as_compute`), one record at a time.
+        // shortcut: several records a call (each would fill the same slots) are left out.
+        let as_compute = kind == MESH && p.mesh_compute.is_some();
+        if as_compute {
+            crate::mesh_fallback::count(crate::mesh_fallback::DISPATCHES, 1);
+        } else {
+            // (An indirect execution of the title's goes behind the mesh batch.)
+            self.flush_mesh_batch_for(
+                list,
+                if kind == DISPATCH { crate::mesh_fallback::DISPATCH } else { crate::mesh_fallback::DRAW },
+            );
+        }
+        if as_compute && max != 1 {
+            once!(max, "mesh fallback: an indirect mesh dispatch of several records is left out");
+            why("an indirect mesh dispatch of several records without mesh shaders");
+            return false;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7814,6 +8817,23 @@ impl State {
             (clamped, at, exec_kind, exec_stride)
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
+        // A mesh program run as compute needs no host signature of its own
+        // (`mesh_indirect_as_compute` makes its own of a dispatch and a draw), and a host
+        // without mesh shaders may refuse a mesh one.
+        if as_compute {
+            let counted = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            let ran = self.mesh_indirect_as_compute(list, p, (bounded, at, stride), counted);
+            if ran {
+                // (A batched run is recorded at its batch's flush, before the list closes.)
+                list.bump_indirect_epoch();
+                self.rect_indirect_cache = None;
+                list.note_gpu_work();
+                inc_drawn();
+            } else {
+                why("the mesh program as compute did not run");
+            }
+            return ran;
+        }
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             why("no host signature");
             return false;
@@ -8028,7 +9048,7 @@ fn host_signature_cloned(kind: u32, stride: u32) -> Option<ID3D12CommandSignatur
     HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()))
 }
 
-/// [`host_signature`], from the signatures every thread shares.
+/// [`host_signature_cloned`], from the signatures every thread shares.
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
@@ -8518,6 +9538,15 @@ fn describe(view: Option<&View>) -> String {
     }
 }
 
+/// The host topology a title's draws with `topology` go out with: the
+/// console's rectangles, fans, loops and quads as triangle lists.
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
+        t => t,
+    }
+}
+
 /// The console's own primitive topologies.
 const TRIANGLE_FAN: u32 = 6;
 const RECTANGLES: u32 = 17;
@@ -8601,6 +9630,27 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
+}
+
+/// A list's blend factor, stencil reference and depth bounds as the title set them (`None`:
+/// not set since the list's reset, a command list's initial value stands: a blend factor and
+/// stencil reference of zero, depth bounds 0 to 1).
+type Dynamic = (Option<[f32; 4]>, Option<u32>, Option<[f32; 2]>);
+
+/// `wanted` set on `list` where it differs from `applied` (what the list has), a value not set
+/// as the host's default; `applied` is then `wanted`.
+fn set_dynamic(list: &HostList, applied: &mut Dynamic, wanted: Dynamic) {
+    if applied.0 != wanted.0 {
+        blend_factor(list, Some(&wanted.0.unwrap_or([0.0; 4])));
+    }
+    if applied.1 != wanted.1 {
+        stencil_ref(list, wanted.1.unwrap_or(0));
+    }
+    if applied.2 != wanted.2 {
+        let [min, max] = wanted.2.unwrap_or([0.0, 1.0]);
+        depth_bounds(list, min, max);
+    }
+    *applied = wanted;
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {

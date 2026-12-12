@@ -232,6 +232,24 @@ $shaderFiles = foreach ($source in $sources) {
     $output
 }
 
+# The light shadow passes include the shared trace: apps/larp/build.rs also builds each without
+# ray queries into no-rt/, which a host without inline ray queries (GTX 10/16) runs in their
+# place (shader_replace.rs, File::no_rt). Without it their dispatches are dropped.
+$noRtShaderFiles = @(foreach ($source in ($sources | Where-Object Extension -EQ '.hlsl')) {
+    $traces = Get-Content -LiteralPath $source.FullName |
+        Where-Object { $_.Trim() -eq '#include "trace_shadow_rays.hlsli"' }
+    if (-not $traces) { continue }
+    $path = Join-Path (Join-Path $shaderOutput 'no-rt') ([IO.Path]::ChangeExtension($source.Name, '.dxil'))
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing shader output '$path'." }
+    $output = Get-Item -LiteralPath $path
+    if ($output.Length -lt 32 -or $output.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+        ($latestInclude -and $output.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+        throw "Shader output '$path' is incomplete or stale. Rebuild before packaging."
+    }
+    $output
+})
+$noRtPattern = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.dxil$'
+
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
@@ -270,6 +288,16 @@ if (Test-Path -LiteralPath $release) {
         }
         if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
+                if ($item.Name -eq 'shader-replace' -and $file.Name -eq 'no-rt' -and $file.PSIsContainer -and
+                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($inner in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($inner.PSIsContainer -or ($inner.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $inner.Name -notmatch $noRtPattern) {
+                            throw "Move '$($inner.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -294,12 +322,20 @@ try {
     foreach ($shader in $shaderFiles) {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
+    if ($noRtShaderFiles) {
+        $noRtPayload = Join-Path $payload 'shader-replace\no-rt'
+        New-Item -ItemType Directory -Path $noRtPayload | Out-Null
+        foreach ($shader in $noRtShaderFiles) {
+            Copy-Item -LiteralPath $shader.FullName -Destination $noRtPayload
+        }
+    }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
     $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
-        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
+        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" }) +
+        @($noRtShaderFiles | ForEach-Object { "shader-replace/no-rt/$($_.Name)" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {
@@ -352,4 +388,4 @@ try {
     }
 }
 
-Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files, $(@($noRtShaderFiles).Count) without ray queries)."

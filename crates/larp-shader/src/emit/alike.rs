@@ -258,6 +258,13 @@ impl Alike {
 /// the lane's own value by another rule (a waterfall loop's descriptor dwords), which differ
 /// from lane to lane. `None` with an indirect exit.
 pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
+    find_with_inputs(p, st, own_reads, &[])
+}
+
+/// Additional uniform inputs supplied by the stage ABI, e.g. the mesh group ID.
+pub(super) fn find_with_inputs(
+    p: &Program, st: &Structured, own_reads: &[Value], uniform_inputs: &[Value],
+) -> Option<Alike> {
     let n = p.blocks.len();
     let regions = super::lower::branch_regions(st, true)?;
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -341,6 +348,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut def: HashMap<Value, usize> = HashMap::new();
     let mut same: HashSet<Value> = HashSet::new();
+    same.extend(uniform_inputs.iter().copied());
     for &(reg, v) in &p.inputs {
         // (the wave's scalars on entry; not the lanes' thread ids)
         if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {

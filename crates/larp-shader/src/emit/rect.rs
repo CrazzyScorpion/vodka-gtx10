@@ -155,12 +155,76 @@ fn build(
     s.outputs = outputs;
     let b = s.entry;
 
+    let (emitted, is_rect) = rect_vertices(&mut s, position, ps_inputs, vertex_order);
+
+    // The rectangle's number: the triangle's, three vertices a rectangle.
+    let mut number = None;
+    if let Some(id) = primitive {
+        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
+        number = Some((id, n));
+    }
+    let stream = s.m.i8(0);
+    let mut block = b;
+    for vertex in 0..max_vertices as usize {
+        if !vertex_order && vertex == 3 {
+            block = s.m.new_block();
+        }
+        for (id, columns) in emitted.iter().enumerate() {
+            let name = if s.outputs[id].comp == 9 {
+                "storeOutput.f32"
+            } else {
+                "storeOutput.i32"
+            };
+            for (col, values) in columns.iter().enumerate() {
+                let args = [
+                    s.m.i32(id as u32),
+                    s.m.i32(0),
+                    s.m.i8(col as u8),
+                    values[vertex],
+                ];
+                s.op(block, name, Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        if let Some((id, n)) = number {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
+            s.op(block, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.op(block, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+        if vertex_order && vertex == 2 {
+            s.op(block, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
+        }
+    }
+    if vertex_order {
+        s.m.terminate(b, Term::Ret);
+    } else {
+        let end = s.m.new_block();
+        s.m.terminate(b, Term::CondBr(is_rect, block, end));
+        s.m.terminate(block, Term::Br(end));
+        s.m.terminate(end, Term::Ret);
+    }
+    Ok(s.finish())
+}
+
+/// What the vertices a rectangle is emitted as carry, from the three it came
+/// as (the module text): `[input][column][vertex]`, and whether the three
+/// make a rectangle (one of them is a corner). With `vertex_order`, two
+/// triangles, (v0, v1, third) and (v0, fifth, sixth); without, the strip
+/// [`strip_vertices`] orders in the first four, its flat values (integers,
+/// and the inputs `ps_inputs` reads flat) the first vertex's. `position` is
+/// the input that holds the position.
+fn rect_vertices(
+    s: &mut Shader,
+    position: usize,
+    ps_inputs: &[SigElement],
+    vertex_order: bool,
+) -> (Vec<Vec<[V; 6]>>, V) {
+    let b = s.entry;
     // Every input of the three vertices: [element][column][vertex].
     let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
     for id in 0..s.inputs.len() {
         let mut columns = Vec::new();
         for col in 0..s.inputs[id].cols {
-            columns.push([0, 1, 2].map(|vertex| load(&mut s, id, col, vertex)));
+            columns.push([0, 1, 2].map(|vertex| load(s, id, col, vertex)));
         }
         corners.push(columns);
     }
@@ -174,33 +238,33 @@ fn build(
     let zero = s.m.f32(0);
     let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
     for &other in &w[1..] {
-        let one_w = same(&mut s, other, w[0]);
-        plain = both(&mut s, plain, one_w);
+        let one_w = same(s, other, w[0]);
+        plain = both(s, plain, one_w);
     }
     for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
-        let together = both(&mut s, same_x, same_y);
-        let apart = not(&mut s, together);
-        plain = both(&mut s, plain, apart);
+        let (same_x, same_y) = (same(s, x[i], x[j]), same(s, y[i], y[j]));
+        let together = both(s, same_x, same_y);
+        let apart = not(s, together);
+        plain = both(s, plain, apart);
     }
     // corner[i]: vertex i is the corner between the other two (the first
     // that shares x with one of them and y with the other).
     let mut corner = [s.m.bool(false); 3];
     for i in 0..3 {
         let (a, c) = ((i + 1) % 3, (i + 2) % 3);
-        let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
-        let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
-        let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
-        let shares = either(&mut s, one, other);
-        let mut here = both(&mut s, shares, plain);
+        let (xa, yc) = (same(s, x[i], x[a]), same(s, y[i], y[c]));
+        let (xc, ya) = (same(s, x[i], x[c]), same(s, y[i], y[a]));
+        let (one, other) = (both(s, xa, yc), both(s, xc, ya));
+        let shares = either(s, one, other);
+        let mut here = both(s, shares, plain);
         for &found in &corner[..i] {
-            let earlier = not(&mut s, found);
-            here = both(&mut s, here, earlier);
+            let earlier = not(s, found);
+            here = both(s, here, earlier);
         }
         corner[i] = here;
     }
-    let first_two = either(&mut s, corner[0], corner[1]);
-    let is_rect = either(&mut s, first_two, corner[2]);
+    let first_two = either(s, corner[0], corner[1]);
+    let is_rect = either(s, first_two, corner[2]);
 
     // What the emitted vertices carry: [element][column][vertex].
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
@@ -250,51 +314,66 @@ fn build(
         emitted.push(out);
     }
 
+    (emitted, is_rect)
+}
+
+/// The geometry shader (a DXIL container) for a rectangle list whose
+/// translated pixel shader `ps` reads the barycentrics stand-ins
+/// ([`super::bary_gs`]): the rectangle completed as [`rect_list_gs`] does
+/// for a pixel shader that observes the vertex order (two triangles), and
+/// each of its two triangles carrying the stand-ins as [`super::bary_gs`]
+/// writes them for a triangle: the weights at the triangle's own three
+/// vertices, and the other vertices' values of that triangle (its fourth
+/// vertex's where it has it). That is what a host with barycentrics draws
+/// behind [`rect_list_gs`].
+pub fn rect_bary_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let ps_inputs = {
+        let c = Container::parse(ps)?;
+        match c.part(FourCC::ISG1) {
+            Some(part) => super::signature(part.data)?,
+            None => Vec::new(),
+        }
+    };
+    let inputs = super::bary_gs::vertex_outputs(vs)?;
+    let super::bary_gs::Layout { inputs, outputs, sources } =
+        super::bary_gs::layout(inputs, &ps_inputs, TRIANGLE_VERTICES)?;
+    let Some(position) = inputs
+        .iter()
+        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
+    else {
+        return Err(unsupported("a rectangle list without a four-component position"));
+    };
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry {
+        max_vertices: TRIANGLE_VERTICES,
+    });
+    s.inputs = inputs;
+    s.outputs = outputs;
+    let b = s.entry;
+    // Two triangles: every value as computed, none copied flat.
+    let (emitted, _) = rect_vertices(&mut s, position, &[], true);
     // The rectangle's number: the triangle's, three vertices a rectangle.
-    let mut number = None;
-    if let Some(id) = primitive {
-        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
-        number = Some((id, n));
-    }
+    let primitive = sources
+        .iter()
+        .any(|x| matches!(x, super::bary_gs::Source::Primitive))
+        .then(|| s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]));
     let stream = s.m.i8(0);
-    let mut block = b;
-    for vertex in 0..max_vertices as usize {
-        if !vertex_order && vertex == 3 {
-            block = s.m.new_block();
+    for vertex in 0..TRIANGLE_VERTICES {
+        // Vertex `local` of the emitted triangle that starts at `first`.
+        let (first, local) = (vertex / 3 * 3, vertex % 3);
+        for (out, source) in sources.iter().enumerate() {
+            let at = |_: &mut Shader, id: usize, col: u8, k: u32| emitted[id][usize::from(col)][(first + k) as usize];
+            let values = super::bary_gs::values(&mut s, out, source, local, primitive, at);
+            super::bary_gs::store(&mut s, out, values);
         }
-        for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
-            };
-            for (col, values) in columns.iter().enumerate() {
-                let args = [
-                    s.m.i32(id as u32),
-                    s.m.i32(0),
-                    s.m.i8(col as u8),
-                    values[vertex],
-                ];
-                s.op(block, name, Attr::NoUnwind, s.t.void, 5, &args);
-            }
-        }
-        if let Some((id, n)) = number {
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
-            s.op(block, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
-        }
-        s.op(block, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
-        if vertex_order && vertex == 2 {
-            s.op(block, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
+        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+        // The strip ends after the first triangle.
+        if vertex == 2 {
+            s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
         }
     }
-    if vertex_order {
-        s.m.terminate(b, Term::Ret);
-    } else {
-        let end = s.m.new_block();
-        s.m.terminate(b, Term::CondBr(is_rect, block, end));
-        s.m.terminate(block, Term::Br(end));
-        s.m.terminate(end, Term::Ret);
-    }
+    s.m.terminate(b, Term::Ret);
     Ok(s.finish())
 }
 

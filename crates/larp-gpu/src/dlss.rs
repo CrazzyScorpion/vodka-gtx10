@@ -1553,6 +1553,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
             ran = true;
+            // (The pass goes behind the mesh batch's draws.)
+            state.flush_mesh_batch_for(list, crate::mesh_fallback::LAYER);
             let asked = crate::xess::Dispatch {
                 color,
                 depth,
@@ -1607,6 +1609,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // (The pass goes behind the mesh batch's draws.)
+        state.flush_mesh_batch_for(list, crate::mesh_fallback::LAYER);
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
         let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));

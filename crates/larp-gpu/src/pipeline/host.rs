@@ -728,6 +728,21 @@ impl Stage {
     }
 }
 
+/// The mesh fallback (a host without mesh shaders, after PR 2581): how a mesh pipeline
+/// runs there. The mesh program runs as compute (`cs`), writing its groups' outputs to the mesh
+/// buffer bound as its root UAV `t<SLOT_MESH_OUT>`; the pipeline it belongs to then draws them as
+/// a triangle list with the pass-through vertex shader, which reads the buffer as its root SRV
+/// `t<SLOT_MESH_IN>`. `layout` is where each group's outputs lie.
+pub(crate) struct MeshCompute {
+    /// The CS emits a dense index list and the VS evaluates vertex attributes.
+    pub(crate) indexed: bool,
+    pub(crate) cs: HostPipeline,
+    pub(crate) layout: larp_shader::emit::MeshOut,
+    /// What its sampled indirect runs wrote: whether its runs take small windows
+    /// (`crate::mesh_fallback::MeshSizes`).
+    pub(crate) sizes: Arc<crate::mesh_fallback::MeshSizes>,
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -745,9 +760,14 @@ pub(crate) struct HostPipeline {
     pub(crate) inputs: Arc<[Input]>,
     pub(crate) input_ranges: [(u8, u8); 32],
     /// How `RECTANGLES` (`TOPO(19)`) draws are completed on the host:
-    /// geometry stage (`rect_list_gs`), zero-GS vertex expansion
-    /// (`ExpandTriangles`), or CPU fallback (`None`).
+    /// geometry stage (`rect_list_gs`, or `rect_bary_gs` with `bary`), zero-GS
+    /// vertex expansion (`ExpandTriangles`), or CPU fallback (`None`).
     pub(crate) rects: RectMode,
+    /// Has the barycentrics geometry stage (`larp_shader::emit::bary_gs`, or
+    /// `rect_bary_gs` with `rects`), which takes triangles: lists and strips only.
+    pub(crate) bary: bool,
+    /// A mesh pipeline drawn without mesh shaders ([`MeshCompute`]).
+    pub(crate) mesh_compute: Option<Box<MeshCompute>>,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -814,6 +834,16 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // Whether mesh programs run as compute is known once the host device is made
+        // (`crate::host::create`): made first, so a pipeline made before it does not take (and
+        // keep) the mesh path on a host without mesh shaders.
+        if mesh.is_some() {
+            host()?;
+        }
+        if mesh.is_some() && larp_shader::emit::mesh_as_compute() {
+            // (With `quad`, the quad mask variant of its graphics half.)
+            return Self::mesh_compute(shaders, g, quad);
+        }
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
@@ -949,6 +979,7 @@ impl HostPipeline {
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
+                            || slot == larp_shader::emit::SLOT_MESH_OUT
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
@@ -1175,6 +1206,8 @@ impl HostPipeline {
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
+                bary: false,
+                mesh_compute: None,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
@@ -1256,6 +1289,8 @@ impl HostPipeline {
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
                 rects: RectMode::None,
+                bary: false,
+                mesh_compute: None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
@@ -1281,12 +1316,53 @@ impl HostPipeline {
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
         }
+        // The barycentrics fallback (a host without barycentrics, after PR 2581): a pixel
+        // shader translated for it (`larp_shader::emit::set_host_barycentrics`) reads inputs only
+        // the barycentrics geometry stage writes. A rectangle list gets one stage that does both
+        // (`larp_shader::emit::rect_bary_gs`), so its indexed and indirect rectangles still draw.
+        // (A mesh program run as compute draws through `mesh_vs`, which writes the stand-ins
+        // itself: every corner is its own vertex there.)
+        let mut bary_gs = None;
+        let mut rect_bary = false;
+        let mesh_vs = translation(stages[0].0, stages[0].2, fallback)
+            .is_some_and(|t| t.host.root_srvs.contains(&larp_shader::emit::SLOT_MESH_IN));
+        let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, fallback));
+        if let Some(ps) = ps.map(|t| &t.host.dxil[..])
+            && !mesh_vs
+            && larp_shader::emit::needs_bary_gs(ps)
+        {
+            let vs = &translation(stages[0].0, stages[0].2, fallback)?.host.dxil;
+            if rect_gs.is_some() {
+                match larp_shader::emit::rect_bary_gs(vs, ps) {
+                    Ok(gs) => {
+                        rect_gs = Some(gs);
+                        rect_bary = true;
+                    }
+                    Err(e) => {
+                        // `draw` then completes the rectangles it can (not indexed or indirect
+                        // ones), as when the host refuses the rectangle stage.
+                        tracing::warn!(error = %e, ?shaders, "rectangle and barycentrics geometry stage: not made");
+                        rect_gs = None;
+                    }
+                }
+            }
+            if !rect_bary {
+                match larp_shader::emit::bary_gs(vs, ps) {
+                    Ok(gs) => bary_gs = Some(gs),
+                    Err(e) => {
+                        // Without it the pixel shader reads inputs nothing writes.
+                        tracing::warn!(error = %e, ?shaders, "barycentrics geometry stage: not made, the pipeline is refused");
+                        return None;
+                    }
+                }
+            }
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1320,6 +1396,18 @@ impl HostPipeline {
         // A pipeline with the geometry stage or zero-GS rectangle expansion
         // has a name of its own on disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) if rect_bary => super::blobs::name(
+                "graphics rectangles barycentrics",
+                &root_blob,
+                &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
+            Some(gs) if bary_gs.is_some() => super::blobs::name(
+                "graphics barycentrics",
+                &root_blob,
+                &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
+                &state,
+            ),
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
@@ -1356,12 +1444,16 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        // Made again without the geometry stage only when it is the rectangle one alone: with the
+        // barycentrics in it (`bary_gs`, `rect_bary`) the pixel shader would read inputs nothing
+        // writes.
+        let retry = rect_gs.is_some() && !rect_bary;
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref())));
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
-        if made.is_err() && rect_gs.is_some() {
+        if made.is_err() && retry {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
@@ -1420,6 +1512,8 @@ impl HostPipeline {
             } else {
                 RectMode::None
             },
+            bary: bary_gs.is_some() || rect_bary,
+            mesh_compute: None,
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
@@ -1454,6 +1548,77 @@ impl HostPipeline {
                 )
             },
         })
+    }
+}
+
+impl HostPipeline {
+    /// A mesh pipeline on a host without mesh shaders (the mesh fallback, after PR
+    /// 2581): the mesh program as a compute pipeline, and a graphics pipeline of the
+    /// pass-through vertex shader and the title's pixel shader with the title's state, drawing
+    /// triangle lists with no vertex input. The graphics one is returned, as a mesh pipeline
+    /// (the draw path takes it for mesh dispatches), carrying the compute one. With `quad`, the
+    /// quad mask variant of the graphics one (`super::quad_pipeline`): the pixel program's variant
+    /// in its place (or a pixel stage that kills by the mask where it has none) and the sample
+    /// mask all enabled, over the same compute pipeline.
+    fn mesh_compute(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        let ms = shaders.iter().find(|s| s.stage == "mesh")?;
+        let ps = shaders.iter().find(|s| s.stage == "pixel");
+        let Some(g) = g else {
+            return refuse("graphics state not kept (plain description)", shaders);
+        };
+        // (No variant of the pixel program: its draws with a quad sample mask are drawn whole,
+        // said by `Shader::quad_translated`.)
+        if ps.is_some_and(|ps| ps.translated().is_none() || (quad && ps.quad_translated().is_none())) {
+            return None;
+        }
+        // The title's state, drawing triangles from no vertex input.
+        let state = GraphicsState {
+            blend: g.blend,
+            sample_mask: g.sample_mask,
+            rasterizer: g.rasterizer,
+            depth: g.depth,
+            depth_bounds: g.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: g.strip_cut,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            targets: g.targets,
+            depth_format: g.depth_format,
+            samples: g.samples,
+            described: OnceLock::new(),
+        };
+        let make = |(cs, vs, layout): super::MeshPair, indexed| {
+            let compute = HostPipeline::new(&[cs], None, false)?;
+            let mut stages = vec![vs];
+            stages.extend(ps.cloned());
+            let mut graphics = HostPipeline::new(&stages, Some(&state), quad)?;
+            graphics.mesh = true;
+            graphics.name = format!("{shaders:?}").into();
+            graphics.mesh_compute = Some(Box::new(MeshCompute {
+                cs: compute, layout, indexed, sizes: Default::default(),
+            }));
+            Some(graphics)
+        };
+        if let Some(pair) = ms.indexed_mesh(ps.map(|p| &**p)) {
+            if let Some(graphics) = make(pair, true) {
+                static FIRST_INDEXED: std::sync::Once = std::sync::Once::new();
+                FIRST_INDEXED.call_once(|| {
+                    tracing::info!(shader = %ms.hash, "hybrid mesh: first indexed pipeline ready");
+                });
+                return Some(graphics);
+            }
+            // During cache warming, an existing blob deliberately returns
+            // None. Respect that decision for the whole pipeline pair.
+            if super::blobs::passed_over() {
+                return None;
+            }
+            tracing::warn!(shader = %ms.hash, "hybrid mesh: pipeline refused, retrying full compute");
+        }
+        let Some(pair) = ms.mesh_fallback(ps.map(|p| &**p)) else {
+            return refuse("a mesh program that does not run as compute", shaders);
+        };
+        let graphics = make(pair, false)?;
+        Some(graphics)
     }
 }
 

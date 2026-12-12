@@ -198,6 +198,41 @@ pub fn run(
         );
     }
     let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
+    // As the layer does on its device: without D3D12 barycentrics pixel
+    // programs read stand-ins a geometry stage of ours writes; without mesh
+    // shaders (or with those stand-ins) mesh programs translate as compute;
+    // and the pipelines made are the ones the layer makes for them.
+    // `LARP_BARY_FALLBACK=1` and `LARP_MESH_COMPUTE=1` take those paths on
+    // any card, with or without --pipelines.
+    let (barycentrics, mesh, rays) = device.as_ref().map_or((true, true, true), |(h, _)| features(h));
+    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+    let stand_ins = !barycentrics || on("LARP_BARY_FALLBACK");
+    emit::set_host_barycentrics(!stand_ins);
+    emit::set_host_mesh_shaders(mesh && !on("LARP_MESH_COMPUTE") && !stand_ins);
+    // And without inline ray queries (DXR tier 1.1), or with `LARP_RT=0`: no program is
+    // translated with host ray queries, every node test of a walk misses, and the replacements
+    // with ray queries are not used (`larp_gpu::rt::inline_rt`).
+    let inline_rt = rays && !larp_hle::modules::d3d12x::rt_switch_off();
+    emit::set_host_inline_rt(inline_rt);
+    // A reusable DXIL dump needs the game's reserved heap slots. With the
+    // offline defaults, table constants can otherwise read descriptor 1.
+    // Keep ordinary cross-device translation independent of the local GPU.
+    if on("LARP_EMIT_GAME_LAYOUT") {
+        let (gpu, _) = device.as_ref().ok_or_else(|| anyhow::anyhow!("LARP_EMIT_GAME_LAYOUT requires --pipelines"))?;
+        larp_gpu::descriptor::configure_view_layout(&gpu.device);
+        let heap = emit::view_heap_limit();
+        let title = emit::view_title_limit();
+        anyhow::ensure!(title > 0 && title < heap, "could not probe gameplay descriptor limits");
+        println!("game layout  view_heap_limit={heap} view_title_limit={title}");
+    }
+    if stand_ins || emit::mesh_as_compute() || !inline_rt {
+        println!(
+            "fallbacks    barycentrics through a geometry stage: {stand_ins}; mesh programs as compute: {}; every ray a \
+             miss (no inline ray queries): {}",
+            emit::mesh_as_compute(),
+            !inline_rt
+        );
+    }
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = worker_threads(jobs, logical, pipelines, larp_gpu::pipeline::compile_slots);
     let seen = Mutex::new(HashSet::new());
@@ -586,20 +621,15 @@ fn check(
         );
     }
     if let Some((h, stub_ps)) = checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
+        let (route, made) = host_pipeline_route(h, &shader, stub_ps);
         match made {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
+                    t.lines.push(format!("{}  pipeline created{route}", label()));
                 }
             }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
+            Err(e) => t.fail(format!("pipeline{route}: {e}"), &label),
         }
     }
     let Some(v) = checks.validator.as_mut() else {
@@ -639,6 +669,97 @@ fn check(
             t.fail(format!("validator: {first}"), label);
         }
     }
+}
+
+/// What the device has of what the translator falls back from, as the
+/// layer checks its device: D3D12 barycentrics, mesh shaders at shader
+/// model 6.6, and inline ray queries.
+fn features(h: &Host) -> (bool, bool, bool) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: feature queries with out structures of the sizes given.
+    unsafe {
+        let barycentrics = h
+            .device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        let mesh = h
+            .device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            && h
+                .device
+                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+                .is_ok()
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        // Inline ray queries: DXR tier 1.1 (`larp_gpu::rt::inline_rt` asks the same).
+        let rays = h
+            .device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+            && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+        (barycentrics, mesh, rays)
+    }
+}
+
+/// Makes the host pipeline of `shader` the way the game draws it: a mesh program translated
+/// as compute (no mesh shaders, `mesh_out`) as its compute and drawing pipelines, a pixel
+/// program that reads stand-in barycentrics behind its geometry stage, the rest as they are.
+/// Returns the route's note (empty for the plain one) and whether it was made.
+fn host_pipeline_route(
+    h: &Host,
+    shader: &emit::HostShader,
+    stub_ps: &emit::HostShader,
+) -> (&'static str, Result<(), String>) {
+    match shader.stage {
+        HwStage::Vs => ("", h.pipeline(shader, stub_ps).map(drop)),
+        HwStage::Cs => ("", h.compute_pipeline(shader).map(drop)),
+        HwStage::Ms if shader.mesh_out.is_some() => (" (mesh as compute)", mesh_as_compute(h, shader, stub_ps)),
+        HwStage::Ms => ("", h.mesh_pipeline(shader, stub_ps).map(drop)),
+        _ if emit::needs_bary_gs(&shader.dxil) => (" (barycentrics geometry stage)", with_bary_gs(h, shader)),
+        _ => ("", host::stub_vs(shader).and_then(|vs| h.pipeline(&vs, shader).map(drop))),
+    }
+}
+
+/// The layer's pipelines for a mesh program run as compute
+/// (`pipeline::host::MeshCompute`): the program as a compute pipeline, and
+/// the vertex shader that draws what it wrote ([`emit::mesh_vs`]), here
+/// with a pixel shader that reads nothing.
+fn mesh_as_compute(h: &Host, cs: &emit::HostShader, stub_ps: &emit::HostShader) -> Result<(), String> {
+    h.compute_pipeline(cs).map_err(|e| format!("compute: {e}"))?;
+    let layout = cs.mesh_out.as_ref().ok_or("no output layout")?;
+    let vs = emit::HostShader {
+        stage: HwStage::Vs,
+        dxil: emit::mesh_vs(layout, Some(&stub_ps.dxil)).map_err(|e| format!("mesh_vs: {e}"))?,
+        user_data: vec![],
+        samplers: vec![],
+        static_samplers: vec![],
+        root_cbvs: vec![],
+        root_srvs: vec![emit::SLOT_MESH_IN],
+        root_uavs: vec![],
+        root_indexed_views: vec![],
+        mesh_out: None,
+        ..cs.clone()
+    };
+    h.pipeline(&vs, stub_ps).map(drop).map_err(|e| format!("mesh_vs: {e}"))
+}
+
+/// The layer's pipeline for a pixel program that reads the barycentrics
+/// stand-ins: a vertex shader for its inputs, then the geometry stage that
+/// writes the stand-ins ([`emit::bary_gs`]; it leaves out what the vertex
+/// shader writes in their registers).
+fn with_bary_gs(h: &Host, ps: &emit::HostShader) -> Result<(), String> {
+    let vs = host::stub_vs(ps)?;
+    let gs = emit::bary_gs(&vs.dxil, &ps.dxil).map_err(|e| format!("bary_gs: {e}"))?;
+    let root = h.root_signature(&vs, ps)?;
+    h.pipeline_with_gs(&root, &vs.dxil, Some(&gs), &ps.dxil).map(drop)
 }
 
 /// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
@@ -973,13 +1094,9 @@ pub fn prepare_shaders(
                     Ok(shader) => {
                         ok_count.fetch_add(1, Ordering::Relaxed);
                         if let Some((h, stub_ps)) = device {
-                            let made = match shader.stage {
-                                HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-                                HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-                                HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-                                _ => host::stub_vs(&shader)
-                                    .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-                            };
+                            // (The routes `check` takes: on a host without mesh shaders or
+                            // barycentrics, the fallback's pipelines.)
+                            let (_, made) = host_pipeline_route(h, &shader, stub_ps);
                             if made.is_ok() {
                                 pipe_count.fetch_add(1, Ordering::Relaxed);
                             }

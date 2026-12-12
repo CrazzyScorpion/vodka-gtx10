@@ -69,9 +69,14 @@ pub(crate) struct Shader {
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
     unreplaced: OnceLock<Option<Translated>>,
+    /// Optional index generator and vertex program. The original translation
+    /// remains available if either PSO fails or a pixel shader needs corners.
+    hybrid: OnceLock<Option<Box<MeshPair>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
+
+type MeshPair = (Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut);
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -117,6 +122,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
+                hybrid: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
@@ -354,6 +360,134 @@ impl Shader {
         })
     }
 
+    fn hybrid_pair(&self) -> Option<MeshPair> {
+        let full = self.translated()?;
+        let layout = full.host.mesh_out.as_ref()?;
+        if full.replaced || full.stores || full.stores_by_address || full.stores_images || !layout.primitive_at.is_empty() {
+            return None;
+        }
+        let (cs, vs) = match larp_shader::emit::hybrid_mesh(&self.container) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::debug!(shader = %self.hash, error = %e, "hybrid mesh: using full compute");
+                return None;
+            }
+        };
+        let indices = cs.mesh_out.clone()?;
+        let stage = |kind: &'static str, host| Arc::new(Shader {
+            stage: kind,
+            hash: format!("{}.hybrid.{kind}", self.hash),
+            cull: self.cull,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            translated: OnceLock::from(Some(Translated {
+                host,
+                used: full.used.clone(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                plan: OnceLock::new(),
+            })),
+            unreplaced: OnceLock::from(None),
+            hybrid: OnceLock::new(),
+            quad: OnceLock::from(None),
+        });
+        Some((stage("compute", cs), stage("vertex", vs), indices))
+    }
+
+    fn indexed_mesh(&self, ps: Option<&Shader>) -> Option<MeshPair> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("LARP_MESH_VS_MODE").is_ok_and(|v| v == "1")) {
+            return None;
+        }
+        if let Some(pixel) = ps {
+            let translated = pixel.translated()?;
+            if larp_shader::emit::needs_bary_gs(&translated.host.dxil) {
+                return None;
+            }
+        }
+        self.hybrid.get_or_init(|| self.hybrid_pair().map(Box::new)).as_deref().cloned()
+    }
+
+    /// The mesh fallback (a host without mesh shaders, after PR 2581): this mesh program
+    /// seen as a compute stage (its translation there writes its outputs to
+    /// [`larp_shader::emit::SLOT_MESH_OUT`]), and the pass-through vertex shader that draws what
+    /// it wrote in front of the pixel shader `ps` (its stand-ins for barycentrics written there),
+    /// with the layout both use. None when the program did not translate as compute or the
+    /// vertex shader cannot be made (logged).
+    pub(crate) fn mesh_fallback(&self, ps: Option<&Shader>) -> Option<(Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut)> {
+        let t = self.translated()?;
+        let layout = t.host.mesh_out.clone()?;
+        let cs = Arc::new(Shader {
+            stage: "compute",
+            hash: self.hash.clone(),
+            cull: self.cull,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            translated: OnceLock::from(Some(Translated {
+                host: t.host.clone(),
+                used: t.used.clone(),
+                stores: t.stores,
+                stores_by_address: t.stores_by_address,
+                stores_images: t.stores_images,
+                threads: None,
+                replaced: t.replaced,
+                plan: OnceLock::new(),
+            })),
+            unreplaced: OnceLock::from(None),
+            hybrid: OnceLock::new(),
+            quad: OnceLock::from(None),
+        });
+        let ps_dxil = ps.and_then(Shader::translated).map(|t| &t.host.dxil[..]);
+        let dxil = match larp_shader::emit::mesh_vs(&layout, ps_dxil) {
+            Ok(dxil) => dxil,
+            Err(e) => {
+                tracing::warn!(error = %e, shader = %self.hash, "mesh fallback: no pass-through vertex shader for a mesh program");
+                return None;
+            }
+        };
+        let host = larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Vs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![larp_shader::emit::SLOT_MESH_IN],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            mesh_out: None,
+        };
+        let vs = Arc::new(Shader {
+            stage: "vertex",
+            hash: format!("{}.vs", self.hash),
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            translated: OnceLock::from(Some(Translated {
+                host,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                plan: OnceLock::new(),
+            })),
+            unreplaced: OnceLock::from(None),
+            hybrid: OnceLock::new(),
+            quad: OnceLock::from(None),
+        });
+        Some((cs, vs, layout))
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -492,6 +626,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         builder_spilled: OnceLock::new(),
         translated,
         unreplaced: OnceLock::new(),
+        hybrid: OnceLock::new(),
         quad: OnceLock::new(),
     }))
 }
@@ -1015,6 +1150,24 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
+}
+
+/// A reference of the layer's on the title pipeline `this` (none on null):
+/// the title may release a pipeline it has bound before the list is
+/// submitted, and a draw of the layer's deferred past the title's call
+/// (`crate::draw::PendingMesh`) reads it at its own time. Given back with
+/// [`unhold`].
+pub(crate) fn hold(this: This) {
+    if !this.is_null() {
+        object::add_ref(this);
+    }
+}
+
+/// The reference [`hold`] took given back (the box freed at the last).
+pub(crate) fn unhold(this: This) {
+    if !this.is_null() {
+        release(this);
+    }
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.

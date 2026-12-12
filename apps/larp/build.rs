@@ -8,7 +8,11 @@
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! fails the build. A source that includes `trace_shadow_rays.hlsli` (the
+//! light shadow passes) is also compiled into `no-rt/<16 hex>.<stage>.dxil`,
+//! with `LARP_NO_INLINE_RT` defined and the structure type a buffer: the
+//! build a host without inline ray queries uses (`larp_gpu::shader_replace`,
+//! `File::no_rt`).
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -99,10 +103,17 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, no_rt: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    if no_rt {
+        // The build for hosts without inline ray queries (`no-rt/`): the shared trace returns
+        // a miss, and the structure type is a buffer that nothing reads, so no ray query and
+        // no structure view is left in the program.
+        command.args(["-DLARP_NO_INLINE_RT=1", "-DRaytracingAccelerationStructure=ByteAddressBuffer"]);
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -155,12 +166,29 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
+        // The light shadow passes, which do not translate, include the shared trace: also a
+        // build without ray queries into `no-rt/`, for a host without them
+        // (`larp_gpu::shader_replace`, `File::no_rt`).
+        let traces = match std::fs::read_to_string(path) {
+            Ok(source) => source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\""),
+            Err(e) => {
+                failed.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let builds = std::iter::once((out.clone(), false)).chain(traces.then(|| (out.join("no-rt"), true)));
+        for (dir, no_rt) in builds {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                failed.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, no_rt) {
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

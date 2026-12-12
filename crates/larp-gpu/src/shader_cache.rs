@@ -61,6 +61,14 @@ pub fn stats() -> (u64, u64) {
     counts()
 }
 
+/// Whether the host has inline ray queries, into the build key: hashed only without them, so
+/// the translations a host with them cached stay its own.
+pub(crate) fn hash_inline_rt(hash: &mut blake3::Hasher, inline_rt: bool) {
+    if !inline_rt {
+        hash.update(b"no host inline ray queries");
+    }
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
@@ -204,6 +212,22 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        // And the fallbacks for a host without barycentrics or mesh shaders (Pascal): nothing
+        // when the host has both, so the keys of other hosts stay as they were.
+        let (bary, mesh) = (!larp_shader::emit::host_barycentrics(), larp_shader::emit::mesh_as_compute());
+        if bary || mesh {
+            hash.update(b"fallbacks=");
+            hash.update(&[u8::from(bary), u8::from(mesh)]);
+        }
+        // Mesh CS and pass-through VS share a single packed index word per primitive.
+        if mesh {
+            hash.update(b"packed-mesh-indices-v1");
+            hash.update(&[u8::from(std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1"))]);
+        }
+        // And a host without inline ray queries (`crate::rt::inline_rt`), whose programs keep
+        // their walks and miss every node: hashed only then, so the translations a host with
+        // them cached stay its own.
+        hash_inline_rt(&mut hash, larp_shader::emit::host_inline_rt());
         *hash.finalize().as_bytes()
     })
 }
@@ -580,6 +604,26 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // A mesh program lowered as compute: its output layout (0: none).
+    match &s.mesh_out {
+        None => word(&mut out, 0),
+        Some(m) => {
+            word(&mut out, 1);
+            for value in [m.max_vertices, m.max_primitives, m.vertex_stride, m.primitive_stride] {
+                word(&mut out, value);
+            }
+            for at in [&m.vertex_at, &m.primitive_at] {
+                word(&mut out, at.len() as u32);
+                for &offset in at {
+                    word(&mut out, offset);
+                }
+            }
+            for part in [&m.osg1, &m.psg1] {
+                word(&mut out, part.len() as u32);
+                out.extend_from_slice(part);
+            }
+        }
+    }
     out
 }
 
@@ -665,6 +709,30 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_out = match r.word()? {
+        0 => None,
+        1 => {
+            let [max_vertices, max_primitives, vertex_stride, primitive_stride] =
+                [r.word()?, r.word()?, r.word()?, r.word()?];
+            let mut offsets = || -> Option<Vec<u32>> {
+                let n = r.word()? as usize;
+                (0..n.min(1024)).map(|_| r.word()).collect()
+            };
+            let (vertex_at, primitive_at) = (offsets()?, offsets()?);
+            let (osg1, psg1) = (r.list()?, r.list()?);
+            Some(larp_shader::emit::MeshOut {
+                max_vertices,
+                max_primitives,
+                vertex_stride,
+                primitive_stride,
+                vertex_at,
+                primitive_at,
+                osg1,
+                psg1,
+            })
+        }
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -680,6 +748,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        mesh_out,
     })
 }
 

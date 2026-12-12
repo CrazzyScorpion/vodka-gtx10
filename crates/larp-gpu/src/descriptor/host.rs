@@ -251,38 +251,44 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
-            // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            };
-            made.is_ok()
-        };
-        let views = if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
-        tracing::info!(
-            views,
-            "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
-             shader on"
-        );
-        larp_shader::emit::set_view_heap_limit(views - 1);
-        let end = title_end(views);
-        tracing::debug!(
-            title_slots = end,
-            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
-             slots and {STAGED} staged views follow"
-        );
-        larp_shader::emit::set_view_title_limit(end);
+        configure_view_layout(&host.device);
     });
+}
+
+/// Configure the translator before its workers start. Offline DXIL dumps
+/// can use their validation device without starting a second game device.
+pub fn configure_view_layout(device: &ID3D12Device) {
+    let fits = |count: u32| {
+        // SAFETY: plain heap creation; the heap is released at once.
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+        };
+        made.is_ok()
+    };
+    let views = if fits(UNCAPPED_VIEWS) {
+        UNCAPPED_VIEWS
+    } else {
+        PORTABLE_VIEWS
+    };
+    tracing::info!(
+        views,
+        "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
+         shader on"
+    );
+    larp_shader::emit::set_view_heap_limit(views - 1);
+    let end = title_end(views);
+    tracing::debug!(
+        title_slots = end,
+        "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
+         slots and {STAGED} staged views follow"
+    );
+    larp_shader::emit::set_view_title_limit(end);
 }
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not

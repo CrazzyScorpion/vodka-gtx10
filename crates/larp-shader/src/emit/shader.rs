@@ -214,6 +214,23 @@ pub fn mesh_report_slot() -> u32 {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// A mesh program translated as compute (the host has no mesh shaders): the
+/// root UAV `u<SLOT_MESH_OUT>` takes what the mesh outputs would, one
+/// [`MeshOut`] slot per group, for the pass-through vertex shader
+/// (`mesh_vs.rs`) to read back as the root SRV `t<SLOT_MESH_IN>`. Below
+/// the ray-tracing views (`sites::SLOT_RTAS`..+4, `sites::SLOT_RT_COUNTS`).
+pub const SLOT_MESH_OUT: u8 = 247;
+/// See [`SLOT_MESH_OUT`].
+pub const SLOT_MESH_IN: u8 = 246;
+/// Bytes of the [`SLOT_MESH_OUT`] buffer: the header, then the groups'
+/// slots ([`MeshOut::groups_cap`] of them and one more, where groups past
+/// the cap write).
+pub const MESH_OUT_BYTES: u32 = 64 << 20;
+/// Bytes before the first group's slot: the draw arguments of the groups
+/// written (`D3D12_DRAW_ARGUMENTS`: the host writes `3 * max_primitives`
+/// to dword 0 and zero to dword 1 before a dispatch; each group raises
+/// dword 1 to its id + 1, so it holds the group count for an indirect draw).
+pub const MESH_OUT_HEADER: u32 = 256;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
@@ -302,6 +319,76 @@ pub(crate) struct Mesh {
     pub topology: u8,
 }
 
+/// Where a mesh program lowered as compute ([`SLOT_MESH_OUT`]) puts what
+/// its outputs would hold, in bytes from the start of its group's slot:
+/// `max_vertices` vertices of `vertex_stride` bytes, then `max_primitives`
+/// primitives of `primitive_stride` bytes (three indices packed in one dword, then the
+/// per-primitive outputs). Each output element takes one dword per
+/// column, in signature order (`vertex_at`, `primitive_at`). The
+/// pass-through vertex shader (`mesh_vs.rs`) reads the same layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshOut {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_stride: u32,
+    pub primitive_stride: u32,
+    /// Byte offset of each vertex output element (OSG1 order).
+    pub vertex_at: Vec<u32>,
+    /// Byte offset of each per-primitive output element (PSG1 order),
+    /// past the packed index word.
+    pub primitive_at: Vec<u32>,
+    /// The mesh program's vertex outputs as an `OSG1` part, and its
+    /// per-primitive outputs as a `PSG1` part: what the pass-through vertex
+    /// shader outputs.
+    pub osg1: Vec<u8>,
+    pub psg1: Vec<u8>,
+}
+
+impl MeshOut {
+    /// The layout for these maxima and signatures.
+    pub(crate) fn new(max_vertices: u32, max_primitives: u32, outputs: &[SigElement], prims: &[SigElement]) -> Self {
+        let place = |first: u32, elements: &[SigElement]| {
+            let mut at = Vec::with_capacity(elements.len());
+            let mut next = first;
+            for e in elements {
+                at.push(next);
+                next += 4 * u32::from(e.cols);
+            }
+            (at, next)
+        };
+        let (vertex_at, vertex_stride) = place(0, outputs);
+        let (primitive_at, primitive_stride) = place(4, prims);
+        MeshOut {
+            max_vertices,
+            max_primitives,
+            vertex_stride,
+            primitive_stride,
+            vertex_at,
+            primitive_at,
+            // In element order, as the offsets above: sorted by register the
+            // elements would no longer stand beside their offsets.
+            osg1: container::signature_in_order(outputs, false),
+            psg1: container::signature_in_order(prims, false),
+        }
+    }
+
+    /// Bytes of one group's slot.
+    pub fn group_bytes(&self) -> u32 {
+        self.max_vertices * self.vertex_stride + self.max_primitives * self.primitive_stride
+    }
+
+    /// Groups with a slot of their own in [`MESH_OUT_BYTES`]; one more slot
+    /// takes the writes of every group past them (which draw nothing).
+    pub fn groups_cap(&self) -> u32 {
+        ((MESH_OUT_BYTES - MESH_OUT_HEADER) / self.group_bytes().max(4)).saturating_sub(1).max(1)
+    }
+
+    /// Byte offset of primitive 0 in a group's slot.
+    pub fn primitives_at(&self) -> u32 {
+        self.max_vertices * self.vertex_stride
+    }
+}
+
 /// What a geometry shader declares: triangles in, triangle strips out on
 /// stream 0, one instance.
 #[derive(Debug, Clone, Copy)]
@@ -352,6 +439,16 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// The mesh program is lowered as compute: the outputs go to
+    /// [`SLOT_MESH_OUT`] in this layout (`mesh` stays set while lowering and
+    /// is cleared before [`Shader::finish`]).
+    pub mesh_compute: Option<MeshOut>,
+    /// Every operation on floats stays as the program has it ([`Shader::finish`]): a mesh
+    /// program lowered as compute, whose position no output names.
+    pub exact: bool,
+    /// Separate vertex and index passes of the optional hybrid mesh path.
+    pub mesh_vs: bool,
+    pub mesh_index_only: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -449,6 +546,10 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_compute: None,
+            exact: false,
+            mesh_vs: false,
+            mesh_index_only: false,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -855,7 +956,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        // The outputs below tell what has to stay exact. A mesh program lowered as compute
+        // has none, it stores its position as it stores the rest: all of it stays exact.
+        // Otherwise the depth pass and the colour pass of one mesh differ in the last bit
+        // and `DepthFunc = EQUAL` drops pixels (black blotches that change every frame).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0 && !self.exact;
         self.m.set_fast_fp(fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs

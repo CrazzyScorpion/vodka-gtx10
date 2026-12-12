@@ -50,6 +50,8 @@ pub use larp_gpu::shader_cache::{
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
+/// `LARP_RT=0`: the host's ray queries off, for the offline translator too.
+pub use larp_gpu::rt_switch_off;
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.

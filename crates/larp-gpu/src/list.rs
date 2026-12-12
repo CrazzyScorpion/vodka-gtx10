@@ -166,6 +166,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// The mesh batch's draws recorded before what the title records next into
+/// `this` (`crate::draw::State::flush_mesh_batch_for`, told `why` of
+/// `crate::mesh_fallback::WHY`): a barrier, a copy, a clear, a query, the list's close.
+fn flush_mesh(this: This, why: u8) {
+    with_state(this, |list, state| state.flush_mesh_batch_for(list, why));
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -433,10 +440,14 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    {
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        // The mesh batch's runs go in this part, ahead of the wait (nothing of them is recorded
+        // before their flush, so a part holding only them would read as untouched). Before
+        // `flush_kept`, so the holds the batch's draws take are flushed with the rest.
+        state.flush_mesh_batch_for(current, crate::mesh_fallback::END);
+        state.flush_kept(current);
+    }
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -529,10 +540,14 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    {
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        // The mesh batch's runs go before the write, in this part (nothing of them is recorded
+        // before their flush, so a part holding only them would read as untouched and the write
+        // would join the part before). Before `flush_kept`, as at a wait ([`cut`]).
+        state.flush_mesh_batch_for(current, crate::mesh_fallback::END);
+        state.flush_kept(current);
+    }
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -928,7 +943,12 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            // The mesh batch's draws go in before the close, ahead of the kept holds' flush.
+            state.flush_mesh_batch_for(host, crate::mesh_fallback::END);
+            state.flush_kept(host);
+        }
         host.close_title();
     }
     S_OK
@@ -1050,6 +1070,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     thread_local! {
         static LEGACY: std::cell::RefCell<Vec<Barrier>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    flush_mesh(this, crate::mesh_fallback::BARRIER);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
         && count != 0
@@ -1223,6 +1244,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    flush_mesh(this, crate::mesh_fallback::COPY);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1252,6 +1274,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = host_list(this) else {
         return;
     };
+    flush_mesh(this, crate::mesh_fallback::COPY);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1310,6 +1333,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    flush_mesh(this, crate::mesh_fallback::COPY);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1614,6 +1638,8 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    // The batch's draws go before the copy: it may read what they draw.
+    flush_mesh(this, crate::mesh_fallback::COPY);
     let texture = &copy.texture;
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
     // on the console and may not transition the texture into a copy-source
@@ -1691,6 +1717,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    flush_mesh(this, crate::mesh_fallback::COPY);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1762,6 +1789,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    flush_mesh(this, crate::mesh_fallback::COPY);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1814,6 +1842,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    flush_mesh(this, crate::mesh_fallback::COPY);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -1861,6 +1890,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    flush_mesh(this, crate::mesh_fallback::COPY);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -1985,6 +2015,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        flush_mesh(this, crate::mesh_fallback::QUERY);
         if kind == crate::query::OCCLUSION {
             host.note_gpu_work();
         }
@@ -1995,6 +2026,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        flush_mesh(this, crate::mesh_fallback::QUERY);
         if kind == crate::query::OCCLUSION {
             host.note_gpu_work();
         }
@@ -2105,6 +2137,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
+        flush_mesh(this, crate::mesh_fallback::BARRIER);
         crate::barriers::sync_wait(list);
         #[cfg(feature = "diagnostics")]
         crate::barriers::title_ordered_indirect(list);
@@ -2201,7 +2234,7 @@ mod state {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |list, s| s.set_heaps(list, items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
@@ -2681,6 +2714,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        flush_mesh(this, crate::mesh_fallback::BARRIER);
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

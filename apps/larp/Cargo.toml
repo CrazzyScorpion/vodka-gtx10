@@ -29,6 +29,7 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
