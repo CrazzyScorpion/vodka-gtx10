@@ -218,13 +218,18 @@ fn build(
     let base = s.m.bin(b, Bin::Mul, group, slot);
     let header = k(&mut s, super::shader::MESH_OUT_HEADER);
     let base = s.m.bin(b, Bin::Add, base, header);
-    let (first, pstride) = (k(&mut s, layout.primitives_at()), k(&mut s, layout.primitive_stride));
-    let prim_at = s.m.bin(b, Bin::Mul, prim, pstride);
-    let prim_at = s.m.bin(b, Bin::Add, prim_at, first);
-    let prim_at = s.m.bin(b, Bin::Add, prim_at, base);
+    // The dword of vertex or primitive `n` in the slot's column at `column` ([`MeshOut`]).
+    let four = k(&mut s, 4);
+    let dword = |s: &mut Shader, column: u32, n: V| {
+        let at = s.m.bin(b, Bin::Mul, n, four);
+        let at = s.m.bin(b, Bin::Add, at, base);
+        let column = s.m.i32(column);
+        let at = s.m.bin(b, Bin::Add, at, column);
+        load(s, at)
+    };
     // The compute stage already removed edge flags and zeroed culled primitives.
     // One load also supplies the other corners for barycentric stand-ins.
-    let packed = load(&mut s, prim_at);
+    let packed = dword(&mut s, layout.primitive_column(0), prim);
     let zero = k(&mut s, 0);
     let packed = s.m.select(b, past, zero, packed);
     let ten = k(&mut s, 10);
@@ -240,9 +245,6 @@ fn build(
         let last = k(&mut s, layout.max_vertices.saturating_sub(1));
         s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
     };
-    let vstride = k(&mut s, layout.vertex_stride);
-    let vertex_at = s.m.bin(b, Bin::Mul, index, vstride);
-    let vertex_at = s.m.bin(b, Bin::Add, vertex_at, base);
 
     let f32t = s.t.f32;
     let mut corners = [None; 2];
@@ -254,28 +256,19 @@ fn build(
                 let shift = k(&mut s, 10 * c);
                 let i = unpack(&mut s, shift);
                 let last = k(&mut s, layout.max_vertices.saturating_sub(1));
-                let i = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[i, last]);
-                let v = s.m.bin(b, Bin::Mul, i, vstride);
-                s.m.bin(b, Bin::Add, v, base)
+                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[i, last])
             })),
-            _ => None,
-        };
-        // Each output is contiguous, even when only dword aligned. Load exactly
-        // its columns in one DXIL operation, including float4 positions.
-        let values = match *source {
-            Source::Out { primitive, at } => {
-                let from = if primitive { prim_at } else { vertex_at };
-                let off = k(&mut s, at);
-                let address = s.m.bin(b, Bin::Add, from, off);
-                Some(load_columns(&mut s, address, cols))
-            }
             _ => None,
         };
         for col in 0..cols {
             let bits = match *source {
-                Source::Out { .. } => {
-                    let f = s.m.extract(b, values.unwrap(), u32::from(col));
-                    s.m.cast(b, super::bitcode::Cast::Bitcast, f, i32t)
+                Source::Out { primitive, at } => {
+                    let at = at + 4 * u32::from(col);
+                    if primitive {
+                        dword(&mut s, layout.primitive_column(at), prim)
+                    } else {
+                        dword(&mut s, layout.vertex_column(at), index)
+                    }
                 }
                 Source::Weights => {
                     let c = k(&mut s, u32::from(col));
@@ -285,11 +278,7 @@ fn build(
                     s.m.cast(b, super::bitcode::Cast::Bitcast, w, i32t)
                 }
                 Source::Corner { at, .. } => match (at, corner_vertex) {
-                    (Some(at), Some(v)) => {
-                        let off = k(&mut s, at);
-                        let at = s.m.bin(b, Bin::Add, v, off);
-                        load(&mut s, at)
-                    }
+                    (Some(at), Some(v)) => dword(&mut s, layout.vertex_column(at), v),
                     _ => zero,
                 },
             };
@@ -308,21 +297,17 @@ fn build(
 
 /// The dword at byte `at` of [`super::SLOT_MESH_IN`], as an i32.
 fn load(s: &mut Shader, at: V) -> V {
-    let r = load_columns(s, at, 1);
-    let f = s.m.extract(s.entry, r, 0);
-    s.m.cast(s.entry, super::bitcode::Cast::Bitcast, f, s.t.i32)
-}
-
-fn load_columns(s: &mut Shader, at: V, cols: u8) -> V {
     let b = s.entry;
     let handle = s.root_srv_handle(super::SLOT_MESH_IN);
-    let (undef, mask, align) = (s.m.undef(s.t.i32), s.m.i8((1 << cols) - 1), s.m.i32(4));
-    s.op(
+    let (undef, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+    let r = s.op(
         b,
         "rawBufferLoad.f32",
         Attr::ReadOnly,
         s.t.res_ret,
         139,
         &[handle, at, undef, mask, align],
-    )
+    );
+    let f = s.m.extract(b, r, 0);
+    s.m.cast(b, super::bitcode::Cast::Bitcast, f, s.t.i32)
 }

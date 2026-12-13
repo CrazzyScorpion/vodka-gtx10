@@ -5,7 +5,7 @@
 
 use super::container::{self, Psv, SigElement};
 use super::*;
-use crate::native::{MeshIo, PsInput, StageIo, Usage};
+use crate::native::{MeshIo, PsInput, StageIo, Usage, VsOutput};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 /// `SPI_PS_INPUT_ADDR` bits: PERSP_CENTER, LINEAR_CENTER.
@@ -148,9 +148,14 @@ fn mesh_out_parts_keep_their_elements_beside_their_offsets() {
 /// A mesh program of one wave: lane n's vertex at (n & 1, n & 2) scaled by
 /// `reach`, and the primitive export `prim` from every lane.
 fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
+    triangle_mesh_with(prim, false)
+}
+
+/// [`triangle_mesh`]; with `data`, each primitive also has the float2 output PRIMDATA.
+fn triangle_mesh_with(prim: u32, data: bool) -> Result<HostShader, ShaderError> {
     let reach = 2.0f32;
     let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-    let words = [
+    let mut words = vec![
         0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
         0x0001_00C1,
         0x3604_0281, // v_and_b32 v2, 1, v1
@@ -171,8 +176,11 @@ fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         0x0000_0009,
         0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
         0x0706_0504,
-        S_ENDPGM,
     ];
+    if data {
+        words.extend([0xF800_0203, 0x0000_0504]); // exp param0 v4, v5, off, off
+    }
+    words.push(S_ENDPGM);
     let native = NativeProgram {
         stage: HwStage::Ms,
         wave64: false,
@@ -180,7 +188,8 @@ fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         layout: vec![],
         used: vec![],
         io: StageIo::Ms(MeshIo {
-            outputs: vec![],
+            // (`param` bit 7: of the primitive)
+            outputs: data.then_some(VsOutput { usage: Usage::Generic, row: 0, param: 0x80, fp16: false, pack2: false }).into_iter().collect(),
             clip_cntl: 0,
             threads: 32,
             max_vertices: 32,
@@ -193,10 +202,17 @@ fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
     let mut position = element("SV_Position", 3, 0);
     position.usage = 0xF;
     let osg1 = container::signature(&[position], false);
-    let bytes = container::build(&[(b"OSG1", &osg1)]);
+    let psg1 = container::signature(&[primitive_data()], false);
+    let parts: [(&[u8; 4], &[u8]); 2] = [(b"OSG1", &osg1), (b"PSG1", &psg1)];
+    let bytes = container::build(&parts[..1 + usize::from(data)]);
     let c = Container::parse(&bytes)?;
     let p = crate::spill::build(&native)?;
     translate_structured(&c, &native, &p)
+}
+
+/// The float2 output of each primitive of [`triangle_mesh_with`].
+fn primitive_data() -> SigElement {
+    SigElement { cols: 2, usage: 3, ..element("PRIMDATA", 0, 0) }
 }
 
 /// `cs`'s pass-through vertex shader as a translated shader (what the GPU
@@ -261,6 +277,96 @@ fn a_mesh_program_translates_as_compute_without_mesh_shaders() {
     lower::TEST_MESH_COMPUTE.set(None);
 }
 
+/// What calls return in lane `lane` of group `group` of a compute program, or for vertex `lane` of instance `group` of a
+/// vertex shader, every load giving `packed` ([`super::bitcode::Module::calls`]).
+fn known(lane: u32, group: u32, packed: u32) -> impl Fn(&str, &[Option<u32>]) -> Option<u32> {
+    move |name, args| match name {
+        "flattenedThreadIdInGroup.i32" => Some(lane),
+        "groupId.i32" => Some(group),
+        "loadInput.i32" => Some(if args[1]? == 0 { lane } else { group }),
+        "rawBufferLoad.f32" => Some(packed),
+        "binary.i32" if args[0] == Some(40) => Some(args[1]?.min(args[2]?)), // UMin
+        "tertiary.i32" if matches!(args[0], Some(48 | 49)) => Some(args[1]?.wrapping_mul(args[2]?).wrapping_add(args[3]?)), // IMad, UMad
+        "tertiary.i32" if args[0] == Some(52) => Some(args[3]? >> args[2]? & ((1 << args[1]?) - 1)), // Ubfe
+        _ => None,
+    }
+}
+
+/// The bytes the calls of `dx.op.<name>` of the shader finished last name, lowest first, each once.
+fn places(name: &str, known: &dyn Fn(&str, &[Option<u32>]) -> Option<u32>) -> Vec<u32> {
+    let module = shader::FINISHED.take().expect("a finished shader");
+    let mut at: Vec<u32> = module.calls(name, known).iter().map(|c| c[2].unwrap_or_else(|| panic!("{name} {c:?}: no place"))).collect();
+    shader::FINISHED.set(Some(module));
+    at.sort();
+    at.dedup();
+    at
+}
+
+/// A mesh program run as compute keeps each dword of its vertices in a column of its own: the lanes of a wave, side by
+/// side, store side by side. (A vertex after the other, each lane stored to a line of memory of its own and a GTX 1080
+/// took in 10 GB/s of the 250 it can.) The vertex shader that draws them reads the same places.
+#[test]
+fn a_mesh_program_as_compute_keeps_each_dword_of_its_vertices_in_a_column() {
+    // After the header, for each group: 32 vertices of a position, 32 primitives of an index word.
+    let slot = |group: u32| 256 + group * (32 * 16 + 32 * 4);
+    let columns = |group: u32, vertex: u32| [0, 128, 256, 384].map(|column| slot(group) + column + 4 * vertex);
+    lower::TEST_MESH_COMPUTE.set(Some(true));
+    let cs = triangle_mesh(TRIANGLE);
+    lower::TEST_MESH_COMPUTE.set(None);
+    let cs = cs.unwrap();
+    for (group, lane) in [(0, 0), (0, 1), (0, 31), (5, 7)] {
+        let [x, y, z, w] = columns(group, lane);
+        let stored = places("rawBufferStore.i32", &known(lane, group, 0));
+        assert_eq!(stored, [x, y, z, w, slot(group) + 512 + 4 * lane], "lane {lane} of group {group}");
+    }
+    mesh_vs_shader(&cs, None);
+    // Every corner of primitive 9 of group 5, whose vertices are 3, 17 and 30.
+    for (corner, vertex) in [(0, 3), (1, 17), (2, 30)] {
+        let [x, y, z, w] = columns(5, vertex);
+        let read = places("rawBufferLoad.f32", &known(3 * 9 + corner, 5, 3 | 17 << 10 | 30 << 20));
+        assert_eq!(read, [x, y, z, w, slot(5) + 512 + 4 * 9], "corner {corner}");
+    }
+}
+
+/// What a mesh program run as compute gives each primitive lies as its vertices do: a column for each dword, past the one
+/// of the index words.
+#[test]
+fn per_primitive_outputs_lie_in_columns_past_the_index_words() {
+    let slot = |group: u32| 256 + group * (32 * 16 + 32 * 12);
+    let columns = |group: u32, primitive: u32| [512, 640, 768].map(|column| slot(group) + column + 4 * primitive);
+    lower::TEST_MESH_COMPUTE.set(Some(true));
+    let cs = triangle_mesh_with(TRIANGLE, true);
+    lower::TEST_MESH_COMPUTE.set(None);
+    let cs = cs.unwrap();
+    validate("a mesh program with per-primitive data", &cs.dxil);
+    let stored = places("rawBufferStore.i32", &known(9, 2, 0));
+    assert_eq!(stored[stored.len() - 3..], columns(2, 9));
+    // A pixel shader that reads the data, from register 1.
+    let ps = container::build(&[(b"ISG1", &container::signature(&[SigElement { row: Some(1), ..primitive_data() }], false))]);
+    let vs = mesh_vs_shader(&cs, Some(&ps));
+    validate("its vertex shader", &vs.dxil);
+    let read = places("rawBufferLoad.f32", &known(3 * 9 + 1, 2, 3 | 17 << 10 | 30 << 20));
+    assert_eq!(read[read.len() - 3..], columns(2, 9));
+}
+
+/// The values of the triangle's other vertices, for a pixel shader that weighs them itself, come from those vertices'
+/// places in the columns.
+#[test]
+fn mesh_vs_reads_the_other_vertices_from_their_columns() {
+    let slot = 256 + 5 * (32 * 16 + 32 * 4);
+    let layout = MeshOut::new(32, 32, &[vs_output("SV_Position", 3, 0)], &[]);
+    // The third column of the position of the triangle's second vertex, and the first of its third one's.
+    let input = |index, row| SigElement { index, row: Some(row), cols: 1, usage: 1, ..element(VERTEX_INPUT, 0, 0) };
+    let inputs = [input(vertex_index(1, 0, 2), 1), input(vertex_index(2, 0, 0), 2)];
+    let ps = container::build(&[(b"ISG1", &container::signature(&inputs, false))]);
+    validate("mesh_vs with other vertices", &mesh_vs(&layout, Some(&ps)).unwrap());
+    let read = places("rawBufferLoad.f32", &known(3 * 9, 5, 3 | 17 << 10 | 30 << 20));
+    let own = [0, 128, 256, 384].map(|column| slot + column + 4 * 3);
+    let mut want = [&own[..], &[slot + 256 + 4 * 17, slot + 4 * 30, slot + 512 + 4 * 9]].concat();
+    want.sort();
+    assert_eq!(read, want);
+}
+
 #[test]
 fn indexed_mesh_passes_are_separate_from_full_compute() {
     use lower::{TEST_MESH_COMPUTE, MeshPass, with_mesh_pass};
@@ -277,6 +383,8 @@ fn indexed_mesh_passes_are_separate_from_full_compute() {
         assert_eq!((m.vertex_stride, m.primitive_stride, m.group_bytes()), (0, 12, 384));
         assert!(cs.root_uavs.contains(&SLOT_MESH_OUT));
         validate("hybrid indices", &cs.dxil);
+        // (an index buffer: one triangle after the other, not columns)
+        assert_eq!(places("rawBufferStore.i32", &known(7, 5, 0)), [256 + 5 * 384 + 7 * 12]);
         let full = triangle_mesh(prim).unwrap().mesh_out.unwrap();
         assert_eq!((full.vertex_stride, full.primitive_stride), (16, 4));
     }

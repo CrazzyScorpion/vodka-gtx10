@@ -7656,14 +7656,13 @@ impl<'a> Lower<'a> {
         );
     }
 
-    /// Mesh as compute: the byte offset of primitive `index` in the slot.
-    fn mesh_primitive_at(&mut self, index: V) -> V {
-        let m = self.s.mesh_compute.as_ref().expect("mesh as compute");
-        let (first, stride) = (m.primitives_at(), m.primitive_stride);
+    /// Mesh as compute: the byte offset in the slot of the dword of vertex or
+    /// primitive `index` in the column at `column` ([`super::MeshOut`]).
+    fn mesh_dword_at(&mut self, column: u32, index: V) -> V {
         let c = self.cur;
-        let (first, stride) = (self.s.m.i32(first), self.s.m.i32(stride));
-        let at = self.s.m.bin(c, Bin::Mul, index, stride);
-        self.s.m.bin(c, Bin::Add, at, first)
+        let (four, column) = (self.s.m.i32(4), self.s.m.i32(column));
+        let at = self.s.m.bin(c, Bin::Mul, index, four);
+        self.s.m.bin(c, Bin::Add, at, column)
     }
 
     fn mesh_index_triangle(&mut self, index: V, corners: [V; 3]) {
@@ -7673,7 +7672,9 @@ impl<'a> Lower<'a> {
         let stride = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
         let base = self.s.m.bin(c, Bin::Mul, group, stride);
         let ids = corners.map(|v| self.s.m.bin(c, Bin::Add, base, v));
-        let at = self.mesh_primitive_at(index);
+        // (an index buffer: one triangle after the other)
+        let bytes = self.s.m.i32(self.s.mesh_compute.as_ref().expect("mesh as compute").primitive_stride);
+        let at = self.s.m.bin(c, Bin::Mul, index, bytes);
         let slot = self.mesh_base();
         let address = self.s.m.bin(c, Bin::Add, slot, at);
         let out = self.s.root_uav_handle(super::SLOT_MESH_OUT);
@@ -7686,7 +7687,8 @@ impl<'a> Lower<'a> {
 
     /// Keep the export's three 10-bit fields together. Zero means a degenerate triangle.
     fn mesh_out_indices(&mut self, index: V, packed: V) {
-        let at = self.mesh_primitive_at(index);
+        let column = self.s.mesh_compute.as_ref().expect("mesh as compute").primitive_column(0);
+        let at = self.mesh_dword_at(column, index);
         self.mesh_out_store(at, packed);
     }
 
@@ -15854,26 +15856,20 @@ impl<'a> Lower<'a> {
                 _ => (".i32", x),
             };
             let placed = self.s.mesh_compute.as_ref().filter(|_| mesh).map(|layout| {
-                let element = if primitive { layout.primitive_at[id] } else { layout.vertex_at[id] };
-                (element + 4 * u32::from(col), layout.vertex_stride)
+                let dword = 4 * u32::from(col);
+                if primitive {
+                    layout.primitive_column(layout.primitive_at[id] + dword)
+                } else {
+                    layout.vertex_column(layout.vertex_at[id] + dword)
+                }
             });
-            if let Some((column, vertex_stride)) = placed {
+            if let Some(column) = placed {
                 // As compute: the value's bits at the element's column of
                 // this lane's vertex or primitive (`x` is the float the
                 // output takes for `.f32`).
                 let bits = if suffix == ".f32" { self.as_int(x) } else { x };
                 let flat = self.mesh_thread();
-                let c = self.cur;
-                let at = if primitive {
-                    let at = self.mesh_primitive_at(flat);
-                    let off = self.s.m.i32(column);
-                    self.s.m.bin(c, Bin::Add, at, off)
-                } else {
-                    let stride = self.s.m.i32(vertex_stride);
-                    let at = self.s.m.bin(c, Bin::Mul, flat, stride);
-                    let off = self.s.m.i32(column);
-                    self.s.m.bin(c, Bin::Add, at, off)
-                };
+                let at = self.mesh_dword_at(column, flat);
                 self.mesh_out_store(at, bits);
                 continue;
             }

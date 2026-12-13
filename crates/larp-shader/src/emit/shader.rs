@@ -10,6 +10,8 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The code of the shader finished last on this thread ([`Shader::finish`]), for tests.
+    pub(crate) static FINISHED: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -326,6 +328,15 @@ pub(crate) struct Mesh {
 /// per-primitive outputs). Each output element takes one dword per
 /// column, in signature order (`vertex_at`, `primitive_at`). The
 /// pass-through vertex shader (`mesh_vs.rs`) reads the same layout.
+///
+/// The vertices do not lie one after the other: each dword of theirs has a
+/// column of the slot, that dword of every vertex in order
+/// ([`MeshOut::vertex_column`]), and so have the primitives'. Lane n writes
+/// vertex n, so a wave's lanes write one run of memory at each store. A
+/// vertex after the other, each lane writes a few bytes of a line of its
+/// own: vertices of 100 bytes and more go into a GTX 1080's memory at 10 GB/s
+/// so, and at 250 in columns. (The index pass has no vertices, and its
+/// primitives are an index buffer, one after the other.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshOut {
     pub max_vertices: u32,
@@ -386,6 +397,18 @@ impl MeshOut {
     /// Byte offset of primitive 0 in a group's slot.
     pub fn primitives_at(&self) -> u32 {
         self.max_vertices * self.vertex_stride
+    }
+
+    /// Byte offset in a group's slot of the column of the vertices' dword at
+    /// byte `at` of a vertex: vertex n's is `4 * n` bytes into it.
+    pub fn vertex_column(&self, at: u32) -> u32 {
+        at * self.max_vertices
+    }
+
+    /// [`MeshOut::vertex_column`], of the primitives' dword at byte `at` of a
+    /// primitive.
+    pub fn primitive_column(&self, at: u32) -> u32 {
+        self.primitives_at() + at * self.max_primitives
     }
 }
 
@@ -992,6 +1015,8 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        #[cfg(test)]
+        FINISHED.with(|f| f.replace(Some(self.m.clone())));
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

@@ -110,6 +110,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -259,6 +260,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -270,12 +272,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
+#[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
@@ -1660,6 +1664,65 @@ impl Writer {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out
+    }
+}
+
+/// What the code computes, for tests.
+#[cfg(test)]
+impl Module {
+    /// The arguments of every call of `dx.op.<name>`, the opcode first, as the numbers they come to where `known` tells
+    /// what a call of another function returns (its name, its arguments): none for what hangs on anything else.
+    pub fn calls(&self, name: &str, known: &dyn Fn(&str, &[Option<u32>]) -> Option<u32>) -> Vec<Vec<Option<u32>>> {
+        let numbers = |args: &[V]| args.iter().map(|&a| self.number(a, known)).collect();
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| match &self.insts[i as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name.strip_prefix("dx.op.") == Some(name) => Some(numbers(args)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn number(&self, v: V, known: &dyn Fn(&str, &[Option<u32>]) -> Option<u32>) -> Option<u32> {
+        let V::Inst(i) = v else {
+            return self.int_value(v).map(|x| x as u32);
+        };
+        let n = |v: &V| self.number(*v, known);
+        match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (n(a)?, n(b)?);
+                Some(match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::UDiv => a.checked_div(b)?,
+                    Bin::URem => a.checked_rem(b)?,
+                    Bin::Shl => a.wrapping_shl(b),
+                    Bin::LShr => a.wrapping_shr(b),
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    Bin::SDiv | Bin::AShr => return None,
+                })
+            }
+            Op::Cmp(p, a, b) => {
+                let (a, b) = (n(a)?, n(b)?);
+                Some(u32::from(match *p {
+                    pred::EQ => a == b,
+                    pred::IULT => a < b,
+                    pred::IUGE => a >= b,
+                    _ => return None,
+                }))
+            }
+            Op::Select(c, t, f) => n(if n(c)? != 0 { t } else { f }),
+            Op::Cast(Cast::Bitcast, a) | Op::Extract(a, 0) => n(a),
+            Op::Call(f, args) => {
+                let args: Vec<_> = args.iter().map(n).collect();
+                known(self.funcs[*f as usize].name.strip_prefix("dx.op.")?, &args)
+            }
+            _ => None,
+        }
     }
 }
 
