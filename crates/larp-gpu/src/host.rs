@@ -375,10 +375,13 @@ pub(crate) enum CopyClass {
     Taken = 2,
     /// Pieces' bytes (`crate::pieces`, [`Host::pieces_send`]).
     Pieces = 3,
+    /// Tables the CPU writes apart from the buffer shaders read
+    /// (`crate::cardtables`, [`Host::tables_send`]).
+    Tables = 4,
 }
 
 /// How many [`CopyClass`]es there are.
-const COPY_CLASSES: usize = 4;
+const COPY_CLASSES: usize = 5;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -503,11 +506,12 @@ pub(crate) fn copy_line(frames: f64) {
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let [h, o, t, w, b] =
+        [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces, CopyClass::Tables].map(class);
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of tables {:.1} ({:.2}); {:.1} lists, {:.1} \
+         fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -516,6 +520,8 @@ pub(crate) fn copy_line(frames: f64) {
         t.1,
         w.0,
         w.1,
+        b.0,
+        b.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
@@ -2782,6 +2788,12 @@ impl Drop for Counted {
 /// mapping and its host GPU address.
 struct Chunk {
     buffer: ID3D12Resource,
+    /// Where `data` maps another buffer, in upload memory, and `buffer` is in
+    /// the card's: what the list wrote there goes up ahead of its
+    /// submissions ([`HostList::scratch_up`]).
+    up: Option<ID3D12Resource>,
+    /// The bytes the list had used when it went on to its next chunk.
+    left: u64,
     data: usize,
     gpu: u64,
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
@@ -2903,7 +2915,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = scratch_buffer(host, size)?;
+    let (buffer, up, data) = match crate::cardtables::twin(host, size) {
+        Some(twin) => (twin.card, Some(twin.up), twin.data),
+        None => {
+            let (buffer, data) = scratch_buffer(host, size)?;
+            (buffer, None, data)
+        }
+    };
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2916,6 +2934,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
+        up,
+        left: 0,
         data: data as usize,
         gpu,
         card,
@@ -7451,6 +7471,24 @@ impl Host {
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
+    /// Ahead of submission `number`'s lists, under the submission lock, with
+    /// everything the CPU puts in their scratch memory there: what it wrote
+    /// of the tables whose buffer it does not map (`crate::cardtables`), of
+    /// `runs`' scratch memory and of the tables by slot, on the copy queue.
+    fn tables_send(&self, number: u64, runs: &[&HostList]) {
+        if !crate::cardtables::on(self) {
+            return;
+        }
+        let mut copies = Vec::new();
+        for run in runs {
+            run.scratch_up(&mut copies);
+        }
+        let scratch = copies.len();
+        let _held = crate::cardtables::changed(&mut copies);
+        self.copy_send(number, &copies);
+        crate::cardtables::sent(&copies, scratch);
+    }
+
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
     /// work so [`Host::copy_queue`] can advance and signal concurrently with
     /// CPU submission preparation. Called under the submission lock, as
@@ -10423,6 +10461,7 @@ impl Host {
         if crate::heapfeed::queued() {
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
+        self.tables_send(this_submission, runs);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
@@ -12354,7 +12393,9 @@ impl HostList {
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
         while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
-            (s.current, s.used) = (s.current + 1, 0);
+            let (current, used) = (s.current, s.used);
+            s.chunks[current].0.left = used;
+            (s.current, s.used) = (current + 1, 0);
             at = 0;
         }
         if s.current == s.chunks.len() {
@@ -12372,6 +12413,30 @@ impl HostList {
         s.used = at + len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
+    }
+
+    /// Adds to `copies` what the list handed out of the scratch chunks whose
+    /// buffer the CPU does not map ([`Chunk::up`]).
+    fn scratch_up(&self, copies: &mut Vec<CopyUp>) {
+        if !self.has_dirty(DIRTY_SCRATCH) {
+            return;
+        }
+        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (chunk, _)) in s.chunks.iter().enumerate().take(s.current + 1) {
+            let len = if i == s.current { s.used } else { chunk.left };
+            if let Some(up) = &chunk.up
+                && len != 0
+            {
+                copies.push(CopyUp {
+                    class: CopyClass::Tables,
+                    to: chunk.buffer.clone(),
+                    from: up.clone(),
+                    offset: 0,
+                    at: 0,
+                    len,
+                });
+            }
+        }
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

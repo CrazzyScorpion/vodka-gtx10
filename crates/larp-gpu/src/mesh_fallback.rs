@@ -1020,6 +1020,12 @@ fn draw_header(max_primitives: u32, indexed: bool) -> [u32; 5] {
     if indexed { [0, 1, 0, 0, 0] } else { [max_primitives * 3, 0, 0, 0, 0] }
 }
 
+/// Where the draw of a batched indirect run takes its count of commands from: its group count, in
+/// its header (the draw's arguments, at `at`), with `skip` ([`skip_empty`]); `None` without it.
+pub(crate) fn count_at(skip: bool, indexed: bool, at: u64) -> Option<u64> {
+    skip.then(|| if indexed { at } else { at + 4 })
+}
+
 fn read_state(indexed: bool) -> D3D12_RESOURCE_STATES {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_INDEX_BUFFER;
     let mut read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1046,6 +1052,16 @@ fn draw_headers_start_empty_and_keep_the_fixed_argument() {
     assert_eq!(draw_header(32, false), [96, 0, 0, 0, 0]);
     assert_eq!(draw_header(32, true), [0, 1, 0, 0, 0]);
     assert_ne!(read_state(false), read_state(true));
+}
+
+#[test]
+fn a_draw_counts_its_commands_by_its_group_count_or_names_no_count() {
+    // The instance count of plain arguments, the first dword an indexed run's groups add to.
+    assert_eq!(count_at(true, false, 512), Some(516));
+    assert_eq!(count_at(true, true, 512), Some(512));
+    // No offset either: one without a buffer loses the list (0x80070057 when it closes).
+    assert_eq!(count_at(false, false, 512), None);
+    assert_eq!(count_at(false, true, 512), None);
 }
 
 impl MeshRun<'_> {

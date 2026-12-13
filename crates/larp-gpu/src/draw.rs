@@ -6489,9 +6489,8 @@ impl State {
                         (Some(n), _) => l.DrawInstanced(run.max_primitives * 3, n, 0, 0),
                         (None, Some(signature)) => {
                             let (resource, at) = header_at(run.offset);
-                            let count = mf::skip_empty().then_some(resource);
-                            let count_at = if run.indexed { at } else { at + 4 };
-                            l.ExecuteIndirect(signature, 1, resource, at, count, count_at)
+                            let count = mf::count_at(mf::skip_empty(), run.indexed, at);
+                            l.ExecuteIndirect(signature, 1, resource, at, count.map(|_| resource), count.unwrap_or(0))
                         }
                         (None, None) => unreachable!("checked by ready"),
                     }

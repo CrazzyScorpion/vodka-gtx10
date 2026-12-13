@@ -71,15 +71,15 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
-    /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    /// (`larp_shader::emit::SLOT_STRIDES`): `SLOT_STRIDES_COUNT` dwords,
+    /// their GPU address and the table.
+    strides: Option<(u64, crate::cardtables::Table)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
-    /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
-    /// mapping ([`Shifts`], which owns the backing buffer so clones such as
+    /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and the
+    /// table ([`Shifts`], which owns the backing buffer so clones such as
     /// `stage::REGION` never outlive its mapping; larp #5488). Every slot of
     /// the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
@@ -446,27 +446,18 @@ impl HostHeap {
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
-                    let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
-                    let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
-                    let (buffer, data) = match made {
-                        Some(made) => made,
-                        None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
-                    };
-                    // SAFETY: the buffer's whole mapping; a live buffer.
-                    let gpu = unsafe {
-                        std::ptr::write_bytes(data, 0, bytes as usize);
-                        buffer.GetGPUVirtualAddress()
-                    };
-                    crate::host::name(&buffer, || what.to_owned());
-                    Some((buffer, gpu, data as usize))
+                    let table = crate::cardtables::Table::new(host, larp_shader::emit::SLOT_STRIDES_COUNT)?;
+                    crate::host::name(table.buffer(), || what.to_owned());
+                    // SAFETY: a live buffer.
+                    Some((unsafe { table.buffer().GetGPUVirtualAddress() }, table))
                 })
                 .flatten()
         };
         let strides = table("element strides by view heap slot");
         let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
+            .map(|(gpu, table)| (gpu, std::sync::Arc::new(Shifts::new(table))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -1281,7 +1272,7 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.0)
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view
@@ -1292,7 +1283,7 @@ impl HostHeap {
 
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.1.buffer)
+        self.shifts.as_ref().map(|s| s.1.table.buffer())
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1305,7 +1296,7 @@ impl HostHeap {
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| s.1.buffer())
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -1464,13 +1455,11 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, data)) = &self.strides
+        if let Some((_, table)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
             if self.mirror.as_ref().is_none_or(|m| m.stride_changes(index, stride_val)) {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                table.set(index, stride_val);
             }
         }
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
@@ -2517,8 +2506,7 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 }
 
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the
-/// dwords shaders read, mapped, and what each of them holds, in memory of
-/// ours.
+/// dwords shaders read, and what each of them holds, in memory of ours.
 ///
 /// The mapping is write-combined (the card's memory over the bus, or an
 /// upload buffer). A store to it stays in the processor's write-combining
@@ -2526,31 +2514,25 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// out: the unlock of the lock its maker holds, at every view made. So a
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
-pub(crate) struct Shifts<B = ID3D12Resource> {
-    /// Backing resource owning the mapped memory at `card`, kept alive for as
-    /// long as any `Arc<Shifts>` (including `stage::REGION`) exists (larp #5488).
-    buffer: B,
-    card: *mut u32,
+pub(crate) struct Shifts {
+    /// Owns the mapped memory, kept alive for as long as any `Arc<Shifts>`
+    /// (including `stage::REGION`) exists (larp #5488). A slot's dword has
+    /// one writer at a time ([`write_shift`]).
+    table: crate::cardtables::Table,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
-// SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
-// dword has one writer at a time ([`write_shift`]).
-unsafe impl Send for Shifts<ID3D12Resource> {}
-// SAFETY: as above.
-unsafe impl Sync for Shifts<ID3D12Resource> {}
 
 /// Shifts stored to a table, and those its slot held already (diagnostics
 /// builds).
 #[cfg(feature = "diagnostics")]
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-impl<B> Shifts<B> {
-    /// Over the table mapped at `card`, kept alive by `buffer`:
-    /// `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(buffer: B, card: *mut u32) -> Self {
+impl Shifts {
+    /// Over `table`: `SLOT_STRIDES_COUNT` dwords of zero.
+    fn new(table: crate::cardtables::Table) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held }
+        Self { table, held }
     }
 }
 
@@ -2558,7 +2540,7 @@ impl<B> Shifts<B> {
 /// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
-pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
+pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
@@ -2571,10 +2553,9 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
         return;
     }
     held.store(shift as u8, Relaxed);
-    // SAFETY: inside the mapping; shaders read it while we write (a
-    // dword, written with the slot's descriptor, which they read at the
-    // same time likewise).
-    unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    // (Shaders may read it now: they read the slot's descriptor, written with
+    // it, at the same time likewise.)
+    shifts.table.set(index, shift);
 }
 
 /// The report's line (diagnostics builds).
