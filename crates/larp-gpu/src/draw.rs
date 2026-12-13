@@ -4405,9 +4405,12 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                        let view = crate::pipeline::host::by_table(false, slot, compute);
+                        let kind = if view { Arg::Table } else { Arg::Srv };
+                        match self.view_shifts(list, view) {
+                            // SAFETY: an open list; the list holds the table, whose view is the
+                            // bound view heap's own.
+                            Some(at) => unsafe { self.sent.set(list, compute, param, kind, at) },
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
                         continue;
@@ -4655,9 +4658,10 @@ impl State {
 
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
-    /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
-    /// by `list`.
-    fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+    /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), or with
+    /// `view` the handle of the heap's own view of it; the table is held by
+    /// `list`.
+    fn view_shifts(&mut self, list: &HostList, view: bool) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -4666,9 +4670,10 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
+        let at = if view { host.shifts_view()? } else { gpu };
         let asked = (list.id(), gpu);
         if self.heap_tables[1] == asked {
-            return Some(gpu);
+            return Some(at);
         }
         self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table.
@@ -4677,7 +4682,7 @@ impl State {
         {
             list.keep(buffer);
         }
-        Some(gpu)
+        Some(at)
     }
 
     /// For a shader that picks buffers from the view heap by an index it

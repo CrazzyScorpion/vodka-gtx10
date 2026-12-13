@@ -432,4 +432,65 @@ mod device_tests {
         views.set_shift(near, 0);
         assert_eq!((read(near), read(far)), (0, 12));
     }
+
+    /// The slot it reads by is no list's to take, and none that translated programs name.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with no GPU upload heap"]
+    fn a_program_reads_the_shifts_by_the_view_the_heap_has_of_them() {
+        const SOURCE: &str = "cbuffer C : register(b0) { uint4 at; }; ByteAddressBuffer shifts : register(t0); \
+                              RWByteAddressBuffer to : register(u0); \
+                              [numthreads(1, 1, 1)] void main() { to.Store3(0, uint3(shifts.Load(at.x), shifts.Load(at.y), shifts.Load(at.z))); }";
+        let host = card();
+        let heap = crate::descriptor::test_view_heap();
+        let views = heap.host().unwrap();
+        let (near, far) = (77, larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        views.set_shift(near, 8);
+        views.set_shift(far, 12);
+        let range =
+            D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() };
+        let table = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let root = crate::host::root_signature_from_params(
+            &host.device,
+            &[crate::host::root_param_constants(0, 4), table, crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+        )
+        .unwrap();
+        let program = crate::indirect::compute(&host.device, &root, SOURCE).unwrap();
+        let view = views.shifts_view().expect("the heap has no view of its shifts");
+        use larp_shader::emit::{heap_view_slot, loop_report_slot, mesh_report_slot};
+        for slot in [heap_view_slot(), loop_report_slot(), mesh_report_slot()] {
+            assert_ne!(view, views.gpu_handle(slot).ptr, "translated programs have a use of their own for slot {slot}");
+        }
+        let mut taken = Vec::new();
+        while let Some(slot) = views.dynamic(1) {
+            taken.push(views.gpu_handle(slot).ptr);
+        }
+        assert!(!taken.is_empty() && !taken.contains(&view), "a list took the slot of the shifts' view");
+        let list = host.new_list().unwrap();
+        let to = host.uav_buffer(Pool::Bind, 16).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, 12).unwrap();
+        // (Past the table's end a view reads zero.)
+        let at = [near * 4, far * 4, larp_shader::emit::SLOT_STRIDES_COUNT * 4];
+        // SAFETY: an open list, live objects the test holds until the card is done, constants of the parameter's size.
+        unsafe {
+            let l = &list.list;
+            l.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&program);
+            l.SetComputeRoot32BitConstants(0, 3, at.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: view });
+            l.SetComputeRootUnorderedAccessView(2, to.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+            l.ResourceBarrier(&[crate::host::transition(&to, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyBufferRegion(&back, 0, &to, 0, 12);
+        }
+        let got = run(host, &list, &back, 12);
+        let got: Vec<u32> = got.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(got, [8, 12, 0]);
+    }
 }

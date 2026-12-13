@@ -83,6 +83,8 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping; larp #5488). Every slot of
     /// the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
+    /// The slot of the heap's raw view of that table, the last of its [`FIXED_SLOTS`].
+    shifts_view: Option<u32>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -472,8 +474,7 @@ impl HostHeap {
         // `STAGED` region holds its own resources in `super::stage::Staged`
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let shifts_view = shifts.as_ref().map(|_| dynamic_base + FIXED_SLOTS - 1);
         let h = HostHeap {
             heap,
             cpu,
@@ -498,17 +499,15 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
-            // (A view heap's first dynamic slot is the heap view's for good:
-            // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
-            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            next: Mutex::new(DynamicSlots::new(dynamic, FIXED_SLOTS)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(FIXED_SLOTS)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
+            shifts_view,
             buffers: Mutex::default(),
             changed: Mutex::default(),
             #[cfg(feature = "diagnostics")]
@@ -532,6 +531,9 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            if let Some((slot, table)) = h.shifts_view.zip(h.shifts_buffer()) {
+                h.raw_at(slot, table, 0, u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4);
+            }
         }
         Some(h)
     }
@@ -963,6 +965,12 @@ fn word_mask(lo: usize, hi: usize) -> u64 {
     bits << lo
 }
 
+/// The dynamic slots of a view heap that are never handed out, its first ones: the heap view's
+/// ([`HostHeap::heap_view`]), those of the two reports translated programs may store to
+/// (`larp_shader::emit::loop_report_slot`, `mesh_report_slot`; null where nothing shows one), and the
+/// shifts' ([`HostHeap::shifts_view`]).
+const FIXED_SLOTS: u32 = 4;
+
 /// Packed bitset allocator for dynamic descriptor slots (`1` = taken, `0` = free).
 /// Fitting 131,072 slots in 16 KiB keeps the bitmap L1-resident and lets scans
 /// skip 64 taken slots per instruction via `(!word).trailing_zeros()`.
@@ -1284,6 +1292,11 @@ impl HostHeap {
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
         self.shifts.as_ref().map(|s| s.1.table.buffer())
+    }
+
+    /// The handle of the heap's own view of that table, for a one-view table of a root signature.
+    pub(crate) fn shifts_view(&self) -> Option<u64> {
+        self.shifts_view.map(|slot| self.gpu_handle(slot).ptr)
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before

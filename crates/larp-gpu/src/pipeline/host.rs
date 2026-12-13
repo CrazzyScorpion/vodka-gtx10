@@ -542,6 +542,27 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+/// Whether a root view of a translated program (a UAV, else an SRV) is a one-view table in our root
+/// signature: the title's root UAVs, a view of the buffer's host copy whose size bounds the shader's
+/// writes, and our table lists (`SLOT_TABLES`), which the view of the scratch chunk bounds. So is, for a
+/// compute program, the table of raw view shifts (`SLOT_SHIFTS`), by the view its heap has of it: a
+/// translated program reads a shift at every buffer read, at an address that is its wave's, and NVIDIA's
+/// driver reads that once for the wave through a view, for each thread through a root descriptor (a GTX
+/// 1080, 522,240 threads of 8 such reads: 66 us against 97). Everything else is a root descriptor: the
+/// title's root SRVs, at their bytes in the host copy (`crate::draw`), and ours (the table of strides,
+/// the shifts for the stages of a graphics pipeline, which share the parameter, the directory of title
+/// memory by address and its fault notes, ray tracing's).
+pub(crate) fn by_table(uav: bool, slot: u8, compute: bool) -> bool {
+    if uav {
+        !(slot == larp_shader::emit::SLOT_FAULTS
+            || slot == larp_shader::emit::SLOT_MESH_OUT
+            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+            || crate::rt::is_positions_slot(slot))
+    } else {
+        slot == larp_shader::emit::SLOT_TABLES || (compute && slot == larp_shader::emit::SLOT_SHIFTS)
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -968,24 +989,7 @@ impl HostPipeline {
             ] {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // A one-view table: the title's root UAVs, a view of
-                    // the buffer's host copy whose size bounds the shader's
-                    // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
-                    // root descriptor: the title's root SRVs and constant
-                    // views, at their bytes in the host copy
-                    // (`crate::draw`), and ours (the tables of strides and
-                    // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::SLOT_MESH_OUT
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
-                    };
-                    if tabled {
+                    if kind != D3D12_ROOT_PARAMETER_TYPE_CBV && by_table(uav, slot, compute.is_some()) {
                         // Descriptors for both `SLOT_TABLES` and root UAV
                         // one-view tables are written before
                         // `Set*RootDescriptorTable` and held in `self.dynamic`
@@ -993,8 +997,9 @@ impl HostPipeline {
                         // `SLOT_TABLES`, the scratch chunk is CPU-written
                         // before `ExecuteCommandLists` and read-only on the
                         // GPU, unlocking scalar/uniform constant-cache loads
-                        // on NVIDIA Ampere.
-                        let range_flags = if uav {
+                        // on NVIDIA Ampere. The shifts' view is the heap's for
+                        // good, and the CPU writes them while the GPU runs.
+                        let range_flags = if uav || slot == larp_shader::emit::SLOT_SHIFTS {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
@@ -2059,6 +2064,22 @@ mod tests {
         assert_ne!(vs_ia & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         assert_eq!(vs_ia & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         assert_ne!(vs_ia & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    }
+
+    /// In a compute program the host reads a table by a view once for the wave where the address is the wave's, by a
+    /// root view once for each thread; the stages of a graphics pipeline share the root view.
+    #[test]
+    fn compute_programs_read_the_view_shifts_by_a_view_of_their_own() {
+        use larp_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_IN, SLOT_MESH_OUT, SLOT_SHIFTS, SLOT_TABLES};
+        assert!(by_table(false, SLOT_SHIFTS, true));
+        assert!(!by_table(false, SLOT_SHIFTS, false));
+        for compute in [false, true] {
+            assert!(by_table(false, SLOT_TABLES, compute));
+            assert!(by_table(true, 3, compute), "the title's root UAVs");
+            for (uav, slot) in [(false, 3), (false, SLOT_MEMORY), (false, SLOT_MESH_IN), (true, SLOT_MESH_OUT), (true, SLOT_FAULTS)] {
+                assert!(!by_table(uav, slot, compute), "slot {slot}");
+            }
+        }
     }
 
     #[test]
