@@ -977,12 +977,18 @@ struct SingleSlots {
 }
 
 impl SingleSlots {
-    fn take(&mut self, heap: usize) -> Option<u32> {
+    fn take(&mut self, heap: usize, n: u32) -> Option<u32> {
         if self.heap != heap {
             *self = Self::default();
             return None;
         }
-        self.remaining.next()
+        let start = self.remaining.start;
+        let end = start.checked_add(n)?;
+        if n == 0 || end > self.remaining.end {
+            return None;
+        }
+        self.remaining.start = end;
+        Some(start)
     }
 }
 
@@ -1489,6 +1495,13 @@ impl Clone for Built {
 }
 
 impl Built {
+    /// A row descriptor exists only for the CBV class. Slots omitted by
+    /// the layout use the title's default null texture, not a buffer pair.
+    fn missing_constant(&self, k: u32) -> bool {
+        let Some(&index) = self.at.get(k as usize) else { return true };
+        index == 0 || entry_kind(self.entries[usize::from(index) - 1]) != ResourceType::Cbv
+    }
+
     fn retained_bytes(&self) -> usize {
         vec_retained_bytes(&self.entries)
             + vec_retained_bytes(&self.owing)
@@ -1607,6 +1620,26 @@ struct Placed {
     len: usize,
     chunk: usize,
     offset: u64,
+}
+
+/// Whether `record`, at an entry the layout names as constants, is another view's. (A constant view too large for its
+/// record's words, `crate::descriptor::constant_words`, is an entry of the views' table too, and no other view.)
+fn names_another_view(record: &crate::descriptor::Record) -> bool {
+    !matches!(crate::descriptor::view_of_record(record), Some(View::Constant(..)))
+}
+
+/// With no table bound, a shader using rows must still get its own list.
+/// A default root offset would read the first table of the scratch chunk.
+fn null_row_table(words: &mut Vec<u32>, starts: &mut Vec<Placed>, slot: u8, rows: &[u32], len: usize, null: u32, pair: u32) {
+    if rows.is_empty() {
+        return;
+    }
+    let start = words.len();
+    words.resize(start + len, null);
+    for &k in rows {
+        words[start + k as usize] = pair;
+    }
+    starts.push(Placed { slot, source: Source::Own(start), len, chunk: 0, offset: 0 });
 }
 
 #[derive(Clone, Copy)]
@@ -7014,7 +7047,18 @@ impl State {
         let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
+            let rows = &table_plan.row_entries;
+            let row_reach = rows.last().map_or(0, |&k| k + 1);
+            let fixed_reach = (table_plan.named.len() as u32).max(row_reach);
+            if !rows.is_empty() && fixed_reach > LIST_MOST {
+                once!(slot, "draw: dropped, fixed constant view past the end of a slot list");
+                return None;
+            }
+            let mut missing = || {
+                null_row_table(words, starts, slot, rows, fixed_reach as usize, host.title_null(), host.null_constants());
+            };
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                missing();
                 continue;
             };
             // A table of another heap (samplers): as without lists, its
@@ -7024,6 +7068,7 @@ impl State {
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
                 self.mirror_sampler_used(list, &table_plan.used, compute);
+                missing();
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -7067,7 +7112,7 @@ impl State {
                 }
                 &selected[..]
             };
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            let reach = fixed_reach.max(picks.last().map_or(0, |&k| k + 1));
             // Expanded zero-copy standing-table fast path: ~95%+ of binds reuse a
             // standing table without acquiring `thin::table_reading` RwLock,
             // without `lent` / 2× `built_mut` / 2× 256B `mem::replace`, and
@@ -7095,6 +7140,7 @@ impl State {
                 && built.counts.moved == now.moved
                 && table_plan.half_dwords.is_empty()
                 && reach as usize <= built.words.len()
+                && !table_plan.row_entries.iter().any(|&k| built.missing_constant(k))
                 && (built.counts == now || built.lasts_mask & built.counts.dirty_mask(now) == 0)
                 && (built.owed == 0
                     || (built.found.is_empty()
@@ -7204,7 +7250,8 @@ impl State {
                     Some((k, entry_kind(*built.entries.get(entry)?)))
                 }));
             }
-            let fast_table = stood.is_some() && twins.is_empty() && viewed.is_empty() && reach as usize <= len;
+            let fast_table = stood.is_some() && twins.is_empty() && viewed.is_empty() && reach as usize <= len
+                && !table_plan.row_entries.iter().any(|&k| built.missing_constant(k));
             let own_start = if stood.is_some() && !fast_table {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
@@ -7251,6 +7298,13 @@ impl State {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
+                    }
+                }
+                // A missing CBV must not select title_null + 1 (the heap
+                // itself). Fix this stage's copy after any view overrides.
+                for &k in &table_plan.row_entries {
+                    if self.built_ref(compute, at).missing_constant(k) {
+                        *words.get_mut(start + k as usize)? = host.null_constants();
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
@@ -7519,7 +7573,8 @@ impl State {
                 }
                 let decoded = crate::descriptor::record_from_words(record);
                 let staged = match decoded.as_ref() {
-                    Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
+                    Some(crate::descriptor::DecodedRecord::Staged(record))
+                        if entry_kind(e) != ResourceType::Cbv || !larp_shader::emit::mesh_as_compute() => Some(record),
                     _ => None,
                 };
                 let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
@@ -7967,15 +8022,26 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
-        if title.is_none() {
+        let pair = kind == ResourceType::Cbv && larp_shader::emit::mesh_as_compute();
+        let null_entry = || {
             count(null_kind);
-            return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
+            let word = if pair { host.null_constants() } else { host.title_null() };
+            Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::None })
+        };
+        if title.is_none() {
+            return null_entry();
         }
         let record = match pre_record {
             Some(Some(DecodedRecord::Staged(r))) => Some(r),
             Some(_) => None,
             None => crate::descriptor::staged_record(handle),
         };
+        // The next descriptor after a staged view belongs to an unrelated
+        // resource: no rows lie there.
+        if pair && record.as_ref().is_some_and(names_another_view) {
+            as_constants();
+            return null_entry();
+        }
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -8104,7 +8170,11 @@ impl State {
             // the shader reads it through. (A raw view of its scratch would
             // hold no fewer than four bytes, which no fill writes.)
             Some(View::Constant(address, size)) if address == 0 || size == 0 => {
-                let index = self.null_constants(heap_key, host)?;
+                let index = if larp_shader::emit::mesh_as_compute() {
+                    host.null_constants()
+                } else {
+                    self.null_constants(heap_key, host)?
+                };
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
                 drawstat::add(drawstat::CONSTANTS_NULL, 1);
@@ -8127,19 +8197,25 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
+                    let rows = larp_shader::emit::mesh_as_compute();
+                    let index = self.single_range(heap_key, host, if rows { 2 } else { 1 })?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let len = u64::from(size).next_multiple_of(256);
+                    host.raw_at(index, &buffer, offset, len);
+                    if rows {
+                        host.rows_at(index + 1, &buffer, offset, len);
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
                 }
-                None => {
-                    count(null_kind);
-                    Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
-                }
+                None => null_entry(),
             },
+            Some(_) if pair => {
+                as_constants();
+                null_entry()
+            }
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
@@ -8159,8 +8235,7 @@ impl State {
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
-                count(null_kind);
-                Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+                null_entry()
             }
         }
     }
@@ -8275,17 +8350,24 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if let Some(index) = self.singles.take(heap_key) {
+        self.single_range(heap_key, host, 1)
+    }
+
+    /// A raw view and its row view must be in a single contiguous range,
+    /// even at the end of a block or when only the exact request fits.
+    fn single_range(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, count: u32) -> Option<u32> {
+        debug_assert!(matches!(count, 1 | 2));
+        if let Some(index) = self.singles.take(heap_key, count) {
             return Some(index);
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => (host.dynamic(count)?, count),
         };
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        self.singles = SingleSlots { heap: heap_key, remaining: first + 1..first + n };
+        self.singles = SingleSlots { heap: heap_key, remaining: first + count..first + n };
         Some(first)
     }
 
@@ -9709,14 +9791,68 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_view_its_record_cannot_name_whole_is_not_another_view() {
+        // A constant view of 16 KiB or more off 256 bytes, or of 4 MiB or more, is an entry of the views' table, as
+        // every staged view is. (The title's largest, bound in every frame, has 32,304 bytes.)
+        let none: This = std::ptr::null();
+        let mut slots = [[0u32; 8]; 3];
+        let [off, large, buffer] = slots.each_mut().map(|slot| slot.as_mut_ptr() as u64);
+        crate::descriptor::create_cbv(none, &[0x1000_0000, 0, 32_304, 0], off);
+        crate::descriptor::create_cbv(none, &[0x1000_0000, 0, 4 << 20, 0], large);
+        crate::descriptor::create_srv(none, none, &[0; 10], buffer);
+        let record = |at| crate::descriptor::staged_record(at).expect("an entry of the views' table");
+        for at in [off, large] {
+            assert!(!names_another_view(&record(at)), "its constants would read as zeros");
+        }
+        assert!(names_another_view(&record(buffer)));
+    }
+
+    #[test]
+    fn unbound_constant_tables_do_not_alias_the_previous_list() {
+        let mut words = vec![123];
+        let mut starts = Vec::new();
+        null_row_table(&mut words, &mut starts, 3, &[], 8, 100, 106);
+        assert!(starts.is_empty());
+        null_row_table(&mut words, &mut starts, 4, &[1, 3], 4, 100, 106);
+        assert_eq!(words, [123, 100, 106, 100, 106]);
+        assert_eq!((starts[0].slot, starts[0].len), (4, 4));
+        assert!(matches!(starts[0].source, Source::Own(1)));
+    }
+
+    #[test]
+    fn constant_pairs_never_cross_a_slot_reservation() {
+        let mut slots = SingleSlots { heap: 4, remaining: 12..15 };
+        assert_eq!(slots.take(4, 2), Some(12));
+        assert_eq!(slots.take(4, 2), None);
+        assert_eq!(slots.take(4, 1), Some(14));
+        assert_eq!(slots.take(4, 1), None);
+        let mut slots = SingleSlots { heap: 4, remaining: 16..18 };
+        assert_eq!(slots.take(5, 2), None);
+        assert_eq!(slots.take(4, 2), None);
+    }
+
+    #[test]
+    fn missing_constant_rows_cover_holes_wrong_kinds_and_short_tables() {
+        use crate::tablefill::{CBV, CLASS_SHIFT, SRV};
+        let mut built = Built::default();
+        built.entries = vec![CBV << CLASS_SHIFT, (SRV << CLASS_SHIFT) | 2];
+        built.at = vec![1, 0, 2];
+        assert!(!built.missing_constant(0));
+        assert!(built.missing_constant(1));
+        assert!(built.missing_constant(2));
+        assert!(built.missing_constant(3));
+        assert!(built.missing_constant(u32::MAX));
+    }
+
+    #[test]
     fn single_slots_are_taken_in_order_from_the_current_heap() {
         let mut slots = SingleSlots { heap: 4, remaining: 12..14 };
-        assert_eq!(slots.take(4), Some(12));
-        assert_eq!(slots.take(4), Some(13));
-        assert_eq!(slots.take(4), None);
+        assert_eq!(slots.take(4, 1), Some(12));
+        assert_eq!(slots.take(4, 1), Some(13));
+        assert_eq!(slots.take(4, 1), None);
         let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
-        assert_eq!(slots.take(5), None);
-        assert_eq!(slots.take(4), None);
+        assert_eq!(slots.take(5, 1), None);
+        assert_eq!(slots.take(4, 1), None);
     }
 
     #[test]

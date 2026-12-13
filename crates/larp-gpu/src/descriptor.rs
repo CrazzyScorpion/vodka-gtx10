@@ -1555,9 +1555,11 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
-/// The record at `handle` (a slot of a view heap), if it names a view that
-/// is no constant buffer view (those name host memory of the draw's own):
-/// what a staged view is found by (`stage`).
+/// The record at `handle` (a slot of a view heap), if it names an entry of
+/// the views' table: what a staged view is found by (`stage`). That is any
+/// view but a constant buffer view its record names whole
+/// ([`constant_words`]); a larger one is such an entry too
+/// ([`view_of_record`] tells them apart).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)

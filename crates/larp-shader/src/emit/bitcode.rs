@@ -1671,7 +1671,8 @@ impl Writer {
 #[cfg(test)]
 impl Module {
     /// The arguments of every call of `dx.op.<name>`, the opcode first, as the numbers they come to where `known` tells
-    /// what a call of another function returns (its name, its arguments): none for what hangs on anything else.
+    /// what a call of another function returns, in each lane of it (its name, its arguments): none for what hangs on
+    /// anything else.
     pub fn calls(&self, name: &str, known: &dyn Fn(&str, &[Option<u32>]) -> Option<u32>) -> Vec<Vec<Option<u32>>> {
         let numbers = |args: &[V]| args.iter().map(|&a| self.number(a, known)).collect();
         self.blocks
@@ -1709,6 +1710,7 @@ impl Module {
             Op::Cmp(p, a, b) => {
                 let (a, b) = (n(a)?, n(b)?);
                 Some(u32::from(match *p {
+                    pred::SLT => (a as i32) < b as i32,
                     pred::EQ => a == b,
                     pred::IULT => a < b,
                     pred::IUGE => a >= b,
@@ -1716,7 +1718,7 @@ impl Module {
                 }))
             }
             Op::Select(c, t, f) => n(if n(c)? != 0 { t } else { f }),
-            Op::Cast(Cast::Bitcast, a) | Op::Extract(a, 0) => n(a),
+            Op::Cast(Cast::Bitcast, a) | Op::Extract(a, _) => n(a),
             Op::Call(f, args) => {
                 let args: Vec<_> = args.iter().map(n).collect();
                 known(self.funcs[*f as usize].name.strip_prefix("dx.op.")?, &args)

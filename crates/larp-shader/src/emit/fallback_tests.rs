@@ -5,7 +5,7 @@
 
 use super::container::{self, Psv, SigElement};
 use super::*;
-use crate::native::{MeshIo, PsInput, StageIo, Usage, VsOutput};
+use crate::native::{ComputeIo, MeshIo, PsInput, ResourceType, RootParam, StageIo, Usage, UsedResource, VsOutput};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 /// `SPI_PS_INPUT_ADDR` bits: PERSP_CENTER, LINEAR_CENTER.
@@ -445,12 +445,17 @@ fn v_add_f32(dst: u32, a: u32, b: u32) -> u32 {
 /// Translates a pixel program with the input VGPRs `input_addr` enables
 /// and one float4 TEXCOORD0 attribute (attr 0, row 0).
 fn pixel(words: &[u32], input_addr: u32) -> Result<HostShader, ShaderError> {
+    pixel_with(words, input_addr, vec![], vec![])
+}
+
+/// [`pixel`], with the root parameters `layout` and the descriptors `used` of them.
+fn pixel_with(words: &[u32], input_addr: u32, layout: Vec<RootParam>, used: Vec<UsedResource>) -> Result<HostShader, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Ps,
         wave64: false,
         vgprs: 8,
-        layout: vec![],
-        used: vec![],
+        layout,
+        used,
         io: StageIo::Ps {
             inputs: vec![PsInput {
                 usage: Usage::Generic,
@@ -477,6 +482,170 @@ fn pixel(words: &[u32], input_addr: u32) -> Result<HostShader, ShaderError> {
     let c = Container::parse(&bytes).unwrap();
     let p = crate::spill::build(&native)?;
     translate_structured(&c, &native, &p)
+}
+
+/// A table of one constant view, whose place is user dword 0, and a root constant, user dword 2.
+fn table_of_constants() -> (Vec<RootParam>, Vec<UsedResource>) {
+    let table =
+        RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 1 };
+    let constant = RootParam { root: RootType::Constants, user_data: 2, slot: 0, ..table };
+    let used = UsedResource {
+        kind: ResourceType::Cbv,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 0,
+        slot: 1,
+    };
+    (vec![constant, table], vec![used])
+}
+
+/// `s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0`, then `s_buffer_load_dwordx4 s[12:15], s[8:11]` at byte
+/// `offset`, plus s2 with `computed`, into v0 to v3.
+fn reads_constants(offset: u32, computed: bool) -> Vec<u32> {
+    let soffset = if computed { 2 } else { 125 };
+    let mut words = vec![0xBE81_0380, 0xF408_0200, 125 << 25, 0xF428_0304, soffset << 25 | offset];
+    words.extend((0..4).map(|k| 0x7E00_0200 | k << 17 | (12 + k))); // v_mov_b32 v<k>, s<12 + k>
+    words
+}
+
+/// The raw or structured loads of the shader finished last as (row or byte, byte in the row, mask), and the heap slots
+/// of its handles, where the list's word is `word` and user dword 2 is `computed`.
+#[allow(clippy::type_complexity)]
+fn constant_loads(word: u32, computed: u32) -> (Vec<(Option<u32>, Option<u32>, Option<u32>)>, Vec<Option<u32>>) {
+    let known = move |name: &str, args: &[Option<u32>]| match name {
+        "rawBufferLoad.i32" => Some(word),
+        // (every user dword: the table's place is of no account, its list is `word` alone)
+        "cbufferLoadLegacy.i32" => Some(computed),
+        "binary.i32" if args[0] == Some(40) => Some(args[1]?.min(args[2]?)), // UMin
+        _ => None,
+    };
+    let module = shader::FINISHED.take().expect("a finished shader");
+    let loads = module.calls("rawBufferLoad.f32", &known).iter().map(|c| (c[2], c[3], c[4])).collect();
+    let slots = module.calls("createHandleFromHeap", &known).iter().map(|c| c[1]).collect();
+    shader::FINISHED.set(Some(module));
+    (loads, slots)
+}
+
+/// A pixel program of a host without mesh shaders (NVIDIA Pascal) reads the constants of a table's view as rows, through
+/// a structured view of 16-byte elements: the whole heap's at the row the list's word says, or the one the host made
+/// beside the raw view the word names. (A GTX 1080 fetches four dwords of such a view in two steps, of a raw one in four,
+/// and fetches them for each pixel: 12.8 ps a row of a pixel against 5.9.)
+#[test]
+fn a_pixel_program_reads_a_tables_constants_as_rows_without_mesh_shaders() {
+    let [e0, e1] = [0xF800_180F, 0x0302_0100]; // exp mrt0 v0, v1, v2, v3 done vm
+    let program = |offset, computed| {
+        let (layout, used) = table_of_constants();
+        let mut words = reads_constants(offset, computed);
+        words.extend([e0, e1, S_ENDPGM]);
+        pixel_with(&words, PERSP_CENTER, layout, used).unwrap()
+    };
+    let in_heap = CONSTANTS_IN_HEAP | 0x1234;
+    lower::TEST_MESH_COMPUTE.set(Some(true));
+    let fixed = program(0x20, false);
+    assert_eq!(constant_loads(in_heap, 0), (vec![(Some(0x1234 + 2), Some(0), Some(15))], vec![Some(heap_rows_slot())]));
+    assert_eq!(constant_loads(77, 0), (vec![(Some(2), Some(0), Some(15))], vec![Some(78)]));
+    validate("constants as rows", &fixed.dxil);
+    assert_eq!(fixed.constant_reads, [(1, 0, 0x30, 0)]);
+    // At an offset the code computes, a dword at a time: of byte 0x158 + 0x28 = 0x180 on.
+    let computed = program(0x28, true);
+    let rows = |first: u32| (0..4).map(|k| (Some(first + 0x18), Some(4 * k), Some(1))).collect::<Vec<_>>();
+    assert_eq!(constant_loads(in_heap, 0x158), (rows(0x1234), vec![Some(heap_rows_slot())]));
+    assert_eq!(constant_loads(77, 0x158), (rows(0), vec![Some(78)]));
+    validate("constants as rows at a computed offset", &computed.dxil);
+    // A host with mesh shaders reads them as bytes, as ever.
+    lower::TEST_MESH_COMPUTE.set(Some(false));
+    program(0x20, false);
+    assert_eq!(constant_loads(in_heap, 0), (vec![(Some(0x1_2340 + 0x20), None, Some(15))], vec![Some(heap_view_slot())]));
+    assert_eq!(constant_loads(77, 0), (vec![(Some(0x20), None, Some(15))], vec![Some(77)]));
+    lower::TEST_MESH_COMPUTE.set(None);
+}
+
+/// An entry the program declares no constant view (which the host gives no view of rows beside the raw one) is read as
+/// bytes there too.
+#[test]
+fn a_pixel_program_reads_an_entry_declared_no_constant_view_as_bytes() {
+    let (layout, _) = table_of_constants();
+    let mut words = reads_constants(0x20, false);
+    words.extend([0xF800_180F, 0x0302_0100, S_ENDPGM]); // exp mrt0 v0, v1, v2, v3 done vm
+    lower::TEST_MESH_COMPUTE.set(Some(true));
+    let shader = pixel_with(&words, PERSP_CENTER, layout, Vec::new());
+    lower::TEST_MESH_COMPUTE.set(None);
+    validate("constants of no declared kind", &shader.unwrap().dxil);
+    assert_eq!(constant_loads(77, 0), (vec![(Some(0x20), None, Some(15))], vec![Some(77)]));
+}
+
+/// A selected view needs the row slot on *both* paths. The first declaration alone
+/// cannot determine how to read the selected descriptor.
+#[test]
+fn a_selected_constant_uses_rows_only_if_both_views_have_them() {
+    let selected = |other| {
+        let (layout, mut used) = table_of_constants();
+        used.push(UsedResource { kind: other, table_offset_dwords: 8, ..used[0] });
+        let mut words = reads_constants(0x20, false);
+        words.splice(3..3, [
+            0xF408_0400, 125 << 25 | 32, // s_load_dwordx4 s[16:19], s[0:1], 32
+            0xBF06_8002,                 // s_cmp_eq_u32 s2, 0
+            0x8588_1008,                 // s_cselect_b64 s[8:9], s[8:9], s[16:17]
+            0x858A_120A,                 // s_cselect_b64 s[10:11], s[10:11], s[18:19]
+        ]);
+        words.extend([0xF800_180F, 0x0302_0100, S_ENDPGM]);
+        lower::TEST_MESH_COMPUTE.set(Some(true));
+        let shader = pixel_with(&words, PERSP_CENTER, layout, used);
+        lower::TEST_MESH_COMPUTE.set(None);
+        let shader = shader.unwrap();
+        validate("selected constants", &shader.dxil);
+        assert_eq!(shader.constant_reads, [(1, 0, 0x30, 0), (1, 8, 0x30, 0)]);
+        constant_loads(77, 1)
+    };
+    assert_eq!(selected(ResourceType::Cbv), (vec![(Some(2), Some(0), Some(15))], vec![Some(78)]));
+    assert_eq!(selected(ResourceType::Srv), (vec![(Some(0x20), None, Some(15))], vec![Some(77)]));
+}
+
+/// The stages of a graphics pipeline read rows, a mesh program run as a vertex shader with them; the one that runs as
+/// compute does not, nor any stage on a host with mesh shaders.
+#[test]
+fn the_stages_that_read_constants_as_rows() {
+    let reads = |fallback: bool| {
+        lower::TEST_MESH_COMPUTE.set(Some(fallback));
+        let stages = [(HwStage::Vs, false), (HwStage::Ps, false), (HwStage::Ms, true), (HwStage::Ms, false), (HwStage::Cs, false)];
+        let reads = stages.map(|(stage, vertex)| lower::constants_as_rows(stage, vertex));
+        lower::TEST_MESH_COMPUTE.set(None);
+        reads
+    };
+    assert_eq!(reads(true), [true, true, true, false, false]);
+    assert_eq!(reads(false), [false; 5]);
+}
+
+/// A compute program reads a table's constants as bytes on every host: the driver reads them once for a wave there.
+#[test]
+fn a_compute_program_reads_a_tables_constants_as_bytes() {
+    let (layout, mut used) = table_of_constants();
+    // (what it stores to: the table's second view)
+    used.push(UsedResource { kind: ResourceType::Uav, table_offset_dwords: 8, ..used[0] });
+    let mut words = reads_constants(0x20, false);
+    // s_load_dwordx4 s[16:19], s[0:1], 32; buffer_store_dword v0, off, s[16:19], 0
+    words.extend([0xF408_0400, 125 << 25 | 32, 0x38 << 26 | 0x1C << 18, 0x80 << 24 | 4 << 16, S_ENDPGM]);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let bytes = container::build(&[]);
+    let p = crate::spill::build(&native).unwrap();
+    lower::TEST_MESH_COMPUTE.set(Some(true));
+    let shader = translate_structured(&Container::parse(&bytes).unwrap(), &native, &p);
+    lower::TEST_MESH_COMPUTE.set(None);
+    validate("a compute program's constants", &shader.unwrap().dxil);
+    let (loads, slots) = constant_loads(CONSTANTS_IN_HEAP | 0x1234, 0);
+    assert_eq!(loads, [(Some(0x1_2340 + 0x20), None, Some(1))]);
+    assert!(slots.contains(&Some(heap_view_slot())) && !slots.contains(&Some(heap_rows_slot())), "{slots:?}");
 }
 
 /// `pixel` as a host without barycentrics translates it.

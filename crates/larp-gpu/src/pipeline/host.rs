@@ -635,11 +635,32 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// Fixed constant reads that may use the descriptor following the raw one.
+    /// An absent or incompatible table entry needs the typed null pair.
+    pub(crate) row_entries: Vec<u32>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+/// Match Lower::used_kind: a used-resource entry can begin a whole range.
+/// The shader records the dword actually read, including later descriptors.
+fn row_entries(slot: u8, used: &[larp_shader::UsedResource], reads: &[(u8, u32, u32, u32)]) -> Vec<u32> {
+    let mut entries = Vec::new();
+    for &(table, dword, ..) in reads {
+        if table == slot
+            && used.iter().filter(|u| u.table_offset_dwords <= dword)
+                .max_by_key(|u| u.table_offset_dwords)
+                .is_some_and(|u| u.kind == larp_shader::ResourceType::Cbv)
+        {
+            entries.push(dword / 8);
+        }
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    entries
 }
 
 impl Plan {
@@ -691,6 +712,11 @@ impl Plan {
                 halves.dedup();
                 TablePlan {
                     slot,
+                    row_entries: if larp_shader::emit::mesh_as_compute() {
+                        row_entries(slot, &used, &host.constant_reads)
+                    } else {
+                        Vec::new()
+                    },
                     used,
                     named,
                     named_bits,
@@ -2038,6 +2064,24 @@ fn root_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_include_later_descriptors_until_the_next_range() {
+        use larp_shader::{ResourceType, RootType, UsedResource};
+        let cbv = UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 1,
+            dwords: 8,
+            user_data: 0,
+            slot: 2,
+        };
+        let srv = UsedResource { table_offset_dwords: 16, kind: ResourceType::Srv, ..cbv };
+        let reads = [(2, 8, 16, 0), (2, 16, 16, 0), (2, 9, 16, 0), (3, 0, 16, 0)];
+        assert_eq!(row_entries(2, &[srv, cbv], &reads), [1]);
+    }
 
     #[test]
     fn root_flags_deny_unused_stages() {

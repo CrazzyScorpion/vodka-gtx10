@@ -3445,8 +3445,9 @@ impl Module {
             .then_some(reg)
     }
 
-    /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
-    /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
+    /// For a raw-buffer or structured-buffer SRV `dx.op.rawBufferLoad.*`
+    /// (`ResourceProperties` kind `11` or `12`), returns `(func, args,
+    /// source_handle)` from `annotateHandle`.
     fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V], V)> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
@@ -3472,10 +3473,27 @@ impl Module {
         let Const::Aggregate(words) = &self.consts[props as usize].1 else {
             return None;
         };
-        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        // RawBuffer or StructuredBuffer SRV, no UAV/coherent/ROV flags.
         let src = *a.get(1)?;
-        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
-            .then_some((*f, args.as_slice(), src))
+        matches!(
+            self.int_k(V::Const(*words.first()?)),
+            Some((32, 11 | 12))
+        )
+        .then_some((*f, args.as_slice(), src))
+    }
+
+    /// The first byte, a constant, that a load of a structured view's element
+    /// reads of it, and the number of dwords.
+    fn structured_read(&self, i: u32) -> Option<(u32, u32)> {
+        let (_, args, _) = self.raw_srv_load(i)?;
+        // A raw view's load has no byte in an element: it is undefined.
+        let (32, start) = self.int_k(*args.get(3)?)? else {
+            return None;
+        };
+        let (8, mask @ (1 | 3 | 7 | 15)) = self.int_k(*args.get(4)?)? else {
+            return None;
+        };
+        Some((start as u32, mask.count_ones()))
     }
 
     /// Host-populated read-only root SRV tables (`SLOT_TABLES`, `SLOT_SHIFTS`,
@@ -5886,6 +5904,11 @@ impl Module {
     /// floor came back wrong on RTX 50 cards (drivers 610.x), and the
     /// auto-exposure ran away to white in 21:9 cutscenes, where the black
     /// bars leave the floor as the only lower bound (PR #142 by @nuntax).
+    ///
+    /// That holds for raw views. A load of a whole 16-byte element of a
+    /// structured view, which only hosts without mesh shaders are given
+    /// (`constants_as_rows`), begins at the element's second half when nothing
+    /// reads the first: their cards fetch two of its dwords at a time.
     fn narrow_raw_loads(&mut self) {
         let reached = self.reached();
         // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.
@@ -5922,6 +5945,7 @@ impl Module {
                 used_lanes[src as usize] = 0xFF;
             }
         }
+        let mut second_half = vec![false; self.insts.len()];
         for b in 0..self.blocks.len() {
             if !reached[b] {
                 continue;
@@ -5932,15 +5956,36 @@ impl Module {
                 if lanes == 0 || lanes == 0xFF {
                     continue;
                 }
-                let Some((_, _, orig_w)) = self.raw_read_args(V::Inst(id)) else {
+                let (orig_w, from) = if let Some((_, _, w)) = self.raw_read_args(V::Inst(id)) {
+                    (w, 0)
+                } else if let Some((start, w)) = self.structured_read(id) {
+                    (w, if (start, w) == (0, 4) && lanes & 3 == 0 { 2 } else { 0 })
+                } else {
                     continue;
                 };
                 let max_lane = 31 - u32::from(lanes).leading_zeros();
-                if max_lane + 1 < orig_w {
-                    let new_mask = self.i8(((1u32 << (max_lane + 1)) - 1) as u8);
+                if max_lane + 1 < orig_w || from != 0 {
+                    let new_mask = self.i8(((1u32 << (max_lane + 1 - from)) - 1) as u8);
+                    let start = (from != 0).then(|| self.i32(4 * from));
                     if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
                         mut_args[4] = new_mask;
+                        if let Some(start) = start {
+                            mut_args[3] = start;
+                            second_half[id as usize] = true;
+                        }
                     }
+                }
+            }
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if let Op::Extract(V::Inst(src), lane) = &mut self.insts[id as usize].op
+                    && second_half[*src as usize]
+                {
+                    *lane -= 2;
                 }
             }
         }
@@ -9165,6 +9210,87 @@ mod tests {
                 assert_eq!(calls(&s.m, right, name), [a]);
                 assert!(matches!(instruction(&s.m, y), Op::Extract(r, 1) if *r == a));
             }
+        }
+    }
+
+    /// The load of element `row` of a structured view of 16-byte elements at heap slot 5, all of it.
+    fn structured(s: &mut Shader, b: usize, row: V) -> V {
+        let slot = s.m.i32(5);
+        let h = s.heap_handle(b, slot, false, false, (12, 16));
+        let (start, all, four) = (s.m.i32(0), s.m.i8(15), s.m.i32(4));
+        s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, row, start, all, four])
+    }
+
+    /// A load of a structured view's element keeps the dwords something reads, and begins at the half of the 16 bytes
+    /// where the first of them lies: the cards these views are for give two dwords of one at a time.
+    #[test]
+    fn a_structured_load_reads_the_pairs_of_dwords_in_use() {
+        for (read, start, mask, lanes) in [
+            (&[0][..], 0, 1, &[0][..]),
+            (&[0, 1], 0, 3, &[0, 1]),
+            (&[1, 2], 0, 7, &[1, 2]),
+            (&[0, 3], 0, 15, &[0, 3]),
+            (&[2], 8, 1, &[0]),
+            (&[3], 8, 3, &[1]),
+            (&[2, 3], 8, 3, &[0, 1]),
+        ] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let row = s.m.i32(7);
+            let load = structured(&mut s, b, row);
+            let ptr = s.m.global("out", s.t.f32, 3);
+            let values: Vec<V> = read.iter().map(|&lane| s.m.extract(b, load, lane)).collect();
+            for &v in &values {
+                s.m.store(b, ptr, v);
+            }
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(DEAD | FOLD | LOADS);
+
+            let args = s.m.call_args(load, "dx.op.rawBufferLoad.f32").unwrap();
+            assert_eq!(
+                [2, 3, 4].map(|k| s.m.int_k(args[k]).unwrap().1),
+                [7, start, mask],
+                "lanes {read:?}: the element, the byte in it, the mask"
+            );
+            for (&v, &lane) in values.iter().zip(lanes) {
+                assert!(matches!(s.m.op_of(v), Some(Op::Extract(src, n)) if (*src, *n) == (load, lane)), "lanes {read:?}");
+            }
+        }
+    }
+
+    /// Where no store comes between, the same load of a structured view above takes the place of one below, as a raw
+    /// view's does.
+    #[test]
+    fn a_structured_load_above_is_used_again_below() {
+        for stored in [false, true] {
+            let mut s = Shader::new(false);
+            let (entry, below) = (s.entry, s.m.new_block());
+            let other = s.m.new_block();
+            let uav = s.root_uav_handle(3);
+            let (one, undef, four) = (s.m.i8(1), s.m.undef(s.t.i32), s.m.i32(4));
+            let store = |s: &mut Shader, b: usize, value: V| {
+                s.op(b, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav, four, undef, value, undef, undef, undef, one, four]);
+            };
+            let row = s.m.i32(7);
+            let above = structured(&mut s, entry, row);
+            let x = s.m.extract(entry, above, 0);
+            if stored {
+                store(&mut s, entry, x);
+            }
+            let zero = s.m.f32(0);
+            let cond = s.m.cmp(entry, pred::OGT, x, zero);
+            s.m.terminate(entry, Term::CondBr(cond, below, other));
+            s.m.terminate(other, Term::Ret);
+            let again = structured(&mut s, below, row);
+            let y = s.m.extract(below, again, 0);
+            store(&mut s, below, y);
+            s.m.terminate(below, Term::Ret);
+
+            s.m.optimise(DEAD | REUSE | LOADS | DOM_LOADS);
+
+            let left = calls(&s.m, below, "dx.op.rawBufferLoad.f32");
+            assert_eq!(left.len(), usize::from(stored), "a store between: {stored}");
         }
     }
 

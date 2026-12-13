@@ -83,7 +83,7 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping; larp #5488). Every slot of
     /// the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
-    /// The slot of the heap's raw view of that table, the last of its [`FIXED_SLOTS`].
+    /// The slot of the heap's raw view of that table (see [`FIXED_SLOTS`]).
     shifts_view: Option<u32>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
@@ -474,7 +474,7 @@ impl HostHeap {
         // `STAGED` region holds its own resources in `super::stage::Staged`
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
-        let shifts_view = shifts.as_ref().map(|_| dynamic_base + FIXED_SLOTS - 1);
+        let shifts_view = shifts.as_ref().map(|_| dynamic_base + SHIFTS_SLOT);
         let h = HostHeap {
             heap,
             cpu,
@@ -534,6 +534,10 @@ impl HostHeap {
             if let Some((slot, table)) = h.shifts_view.zip(h.shifts_buffer()) {
                 h.raw_at(slot, table, 0, u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4);
             }
+            // A missing constant view must read zeros through either of its
+            // descriptors. The slot after title_null instead shows the heap.
+            h.null_raw_at(h.null_constants());
+            h.null_rows_at(h.null_constants() + 1);
         }
         Some(h)
     }
@@ -965,11 +969,14 @@ fn word_mask(lo: usize, hi: usize) -> u64 {
     bits << lo
 }
 
-/// The dynamic slots of a view heap that are never handed out, its first ones: the heap view's
-/// ([`HostHeap::heap_view`]), those of the two reports translated programs may store to
-/// (`larp_shader::emit::loop_report_slot`, `mesh_report_slot`; null where nothing shows one), and the
-/// shifts' ([`HostHeap::shifts_view`]).
-const FIXED_SLOTS: u32 = 4;
+// Offsets from the first dynamic slot. Slots 0 through 2 hold the raw
+// heap view and the two shader reports (loop and mesh).
+const SHIFTS_SLOT: u32 = 3;
+const HEAP_ROWS_SLOT: u32 = 4;
+const NULL_CONSTANTS_SLOT: u32 = 5;
+/// The first slots of a view heap's dynamic range are never handed out.
+/// The last two form the null constant pair, raw then structured.
+const FIXED_SLOTS: u32 = NULL_CONSTANTS_SLOT + 2;
 
 /// Packed bitset allocator for dynamic descriptor slots (`1` = taken, `0` = free).
 /// Fitting 131,072 slots in 16 KiB keeps the bitmap L1-resident and lets scans
@@ -1203,7 +1210,9 @@ impl HostHeap {
     /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
     /// title buffer's start), at the first dynamic slot of a view heap
     /// (`larp_shader::emit::heap_view_slot`, the same number in every
-    /// translated shader). It is made once, at the first ask after the card
+    /// translated shader). Fallback devices also read the same memory at
+    /// [`larp_shader::emit::heap_rows_slot`] in rows of 16 bytes.
+    /// The views are made once, at the first ask after the card
     /// buffer is made, and never made again or let go: an offset a list
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
@@ -1253,8 +1262,22 @@ impl HostHeap {
             return None;
         };
         *tried = true;
+        let need_rows = larp_shader::emit::mesh_as_compute();
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
+        // An incomplete final row cannot be represented in the structured
+        // view. Bind its bytes separately instead of exposing a partial row.
+        let len = if need_rows { len & !15 } else { len };
+        if len == 0 {
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        // Publish the range only after both descriptors are ready.
+        if need_rows {
+            let rows = self.dynamic_base + HEAP_ROWS_SLOT;
+            debug_assert_eq!(rows, larp_shader::emit::heap_rows_slot());
+            self.rows_at(rows, &buffer, 0, len);
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1269,6 +1292,11 @@ impl HostHeap {
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
         self.dynamic_base - 1
+    }
+
+    /// The raw null constant slot, followed by a structured null slot.
+    pub(crate) fn null_constants(&self) -> u32 {
+        self.dynamic_base + NULL_CONSTANTS_SLOT
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -1681,6 +1709,27 @@ impl HostHeap {
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
+        self.set_shift(index, 0);
+        self.keep(index, None);
+    }
+
+    /// The structured companion of a raw constant view. Match the same
+    /// buffer range, with offsets and element counts in whole rows.
+    pub(crate) fn rows_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        let Some(host) = host() else { return };
+        let desc = rows_desc(offset, len);
+        crate::byteviews::srv(&host.device, buffer, &desc, 16, self.cpu(index));
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+    }
+
+    fn null_rows_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let at = self.cpu(index);
+        let desc = rows_desc(0, 16);
+        // SAFETY: a slot of our heap and a structured description for a null resource.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+        crate::shows::wrote(at, None, "null rows");
         self.set_shift(index, 0);
         self.keep(index, None);
     }
@@ -4074,6 +4123,24 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// Each element holds one row of four dwords of a constant buffer.
+fn rows_desc(offset: u64, len: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    debug_assert!(offset.is_multiple_of(16) && len >= 16 && len.is_multiple_of(16));
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 16,
+                NumElements: (len / 16).clamp(1, u64::from(u32::MAX)) as u32,
+                StructureByteStride: 16,
+                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    }
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -4154,6 +4221,35 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_rows_and_the_null_pair_stay_out_of_the_allocator() {
+        // Heap, two reports, shifts, heap rows, null raw, null rows.
+        assert_eq!(SHIFTS_SLOT, 3);
+        assert_eq!(larp_shader::emit::heap_rows_slot() - larp_shader::emit::heap_view_slot(), HEAP_ROWS_SLOT);
+        assert_eq!(NULL_CONSTANTS_SLOT, HEAP_ROWS_SLOT + 1);
+        let mut slots = DynamicSlots::new(10, FIXED_SLOTS);
+        assert_eq!(slots.take(2), Some(7));
+        assert_eq!(slots.take(1), Some(9));
+        assert_eq!(slots.take(1), None);
+        assert_eq!(slots.clear_range_count(7, 9), 2);
+        assert_eq!(slots.take(2), Some(7));
+    }
+
+    #[test]
+    fn constant_rows_count_whole_rows_at_the_raw_views_byte_offset() {
+        for (offset, len) in [(0, 16), (256, 512), (0x1_0000_0100, 256), (0, larp_shader::emit::CONSTANTS_REACH)] {
+            let desc = rows_desc(offset, len);
+            assert_eq!(desc.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+            assert_eq!(desc.Format, DXGI_FORMAT_UNKNOWN);
+            // SAFETY: rows_desc initializes the buffer member.
+            let view = unsafe { desc.Anonymous.Buffer };
+            assert_eq!(view.StructureByteStride, 16);
+            assert_eq!(view.FirstElement * 16, offset);
+            assert_eq!(u64::from(view.NumElements) * 16, len);
+            assert_eq!(view.Flags, D3D12_BUFFER_SRV_FLAG_NONE);
+        }
+    }
 
     #[test]
     fn recycling_only_takes_resources_from_allocated_slots() {

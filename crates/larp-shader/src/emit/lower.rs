@@ -1045,6 +1045,15 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// Where a table's constants start. `at` counts bytes for a raw view and 16-byte elements for a
+/// structured one. A single program may need both forms for different descriptors.
+#[derive(Clone, Copy)]
+struct TableConstants {
+    h: V,
+    at: V,
+    rows: bool,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -1107,9 +1116,11 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
-    /// The handle and first byte of a table's constant view
-    /// ([`Self::table_constants`]), by block and descriptor load.
-    constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// The handle and first byte (or, with `rows`, first row) of a table's
+    /// constant view ([`Self::table_constants`]), by block and descriptor load.
+    constants: HashMap<(usize, Site, u8), TableConstants>,
+    /// This stage may read a table's constants as rows of 16 bytes ([`constants_as_rows`]).
+    rows: bool,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -3436,6 +3447,15 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Whether a program of `stage` (`vertex`: a mesh program run as a vertex shader) reads the constants of a table's view
+/// as rows, through a structured view of 16-byte elements: in the stages of a graphics pipeline, on a host without mesh
+/// shaders. NVIDIA's cards of that age fetch four dwords of such a view in two steps and of a raw one in four, and fetch a
+/// pixel program's for every pixel (a GTX 1080, 1920x1080 pixels: 5.9 ps a row of each against 12.8; with arithmetic
+/// between the rows, none against 5.6). In a compute program their driver reads either once for a wave.
+pub(super) fn constants_as_rows(stage: HwStage, vertex: bool) -> bool {
+    mesh_as_compute() && stage != HwStage::Cs && (stage != HwStage::Ms || vertex)
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3781,6 +3801,7 @@ impl<'a> Lower<'a> {
             )
         });
         Lower {
+            rows: constants_as_rows(x.native.stage, s.mesh_vs),
             s,
             x,
             shared,
@@ -9653,7 +9674,7 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
+        if let Some(placed) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
@@ -9663,7 +9684,7 @@ impl<'a> Lower<'a> {
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
-                                let r = self.constants_row(h, at, byte >> 4);
+                                let r = self.constants_row(placed, byte >> 4);
                                 rows.insert(byte >> 4, r);
                                 r
                             }
@@ -9674,7 +9695,7 @@ impl<'a> Lower<'a> {
                     None => {
                         let off = self.s.m.i32(4 * k);
                         let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                        self.constants_dword(placed, a)
                     }
                 };
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -10688,7 +10709,12 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    ///
+    /// With `rows` ([`constants_as_rows`]): the handle of a structured view
+    /// of 16-byte elements and the element at which they begin, in the view
+    /// of the same memory at [`super::shader::heap_rows_slot`] or in the one
+    /// at the slot after the raw view's.
+    fn table_constants(&mut self, src: &Source) -> Result<Option<TableConstants>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -10708,13 +10734,13 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let Some(per_lane) = self.split_join(src) else {
-                    return Ok(Some((self.s.m.undef(self.s.t.handle), self.s.m.i32(0))));
+                    return Ok(Some(TableConstants { h: self.s.m.undef(self.s.t.handle), at: self.s.m.i32(0), rows: false }));
                 };
                 (self.descriptor_phi(*block, args, false, 8)?, per_lane)
             }
             Source::Select { scc, args } => {
                 let Some(per_lane) = self.split_join(src) else {
-                    return Ok(Some((self.s.m.undef(self.s.t.handle), self.s.m.i32(0))));
+                    return Ok(Some(TableConstants { h: self.s.m.undef(self.s.t.handle), at: self.s.m.i32(0), rows: false }));
                 };
                 (self.select_index(*scc, args, false)?, per_lane)
             }
@@ -10725,23 +10751,44 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let (in_heap, slot, offset) = self.in_heap(entry);
-        let at = self.s.m.select(c, in_heap, offset, zero);
-        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        // Only a declared CBV has a guaranteed row view next to its raw slot. A choice of
+        // descriptors needs that guarantee on every path. A computed descriptor index can
+        // cross the declared range, even when its base is a CBV.
+        let rows = self.rows && src.leaves().into_iter().all(|leaf| {
+            self.table_place(leaf).is_some()
+                && self.used_kind(leaf).is_some_and(|u| u.kind == ResourceType::Cbv)
+        });
+        let (h, at) = if rows {
+            let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
+            let (view, one, low) =
+                (self.s.m.i32(super::shader::heap_rows_slot()), self.s.m.i32(1), self.s.m.i32(0x0FFF_FFFF));
+            let beside = self.s.m.bin(c, Bin::Add, entry, one);
+            let slot = self.s.m.select(c, in_heap, view, beside);
+            let row = self.s.m.bin(c, Bin::And, entry, low);
+            let at = self.s.m.select(c, in_heap, row, zero);
+            (self.s.heap_handle(c, slot, false, per_lane, (12, 16)), at)
+        } else {
+            let (in_heap, slot, offset) = self.in_heap(entry);
+            let at = self.s.m.select(c, in_heap, offset, zero);
+            (self.s.heap_handle(c, slot, false, per_lane, (11, 0)), at)
+        };
+        let placed = TableConstants { h, at, rows };
         if let Source::Loaded { load, first } = src {
-            self.constants.insert((c, *load, *first), (h, at));
+            self.constants.insert((c, *load, *first), placed);
         }
-        Ok(Some((h, at)))
+        Ok(Some(placed))
     }
 
-    /// The 16 bytes of row `row` of the constants at byte `at` of raw
-    /// buffer `h` ([`Self::table_constants`]), as the load's result: four
-    /// floats to read as integers.
-    fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
+    /// The 16 bytes of row `row` of the constants that [`Self::table_constants`]
+    /// found at `at` of `h`, as the load's result: four floats to read as
+    /// integers.
+    fn constants_row(&mut self, placed: TableConstants, row: u32) -> V {
+        let TableConstants { h, at, rows } = placed;
         let c = self.cur;
-        let k = self.s.m.i32(row << 4);
+        // The byte of a raw view; the element of a structured one, and the byte in it.
+        let k = self.s.m.i32(if rows { row } else { row << 4 });
         let byte = self.s.m.bin(c, Bin::Add, at, k);
-        let iu = self.s.m.undef(self.s.t.i32);
+        let iu = if rows { self.s.m.i32(0) } else { self.s.m.undef(self.s.t.i32) };
         let mask = self.s.m.i8(15);
         let align = self.s.m.i32(4);
         self.s.op(
@@ -10755,14 +10802,20 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// as a constant buffer's rows are read) of the constants that
+    /// [`Self::table_constants`] found at `at` of `h`.
+    fn constants_dword(&mut self, placed: TableConstants, a: V) -> V {
+        let TableConstants { h, at, rows } = placed;
         let c = self.cur;
-        let whole = self.s.m.i32(!3);
-        let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
-        let iu = self.s.m.undef(self.s.t.i32);
+        let (byte, iu) = if rows {
+            let (four, within) = (self.s.m.i32(4), self.s.m.i32(12));
+            let row = self.s.m.bin(c, Bin::LShr, a, four);
+            (self.s.m.bin(c, Bin::Add, at, row), self.s.m.bin(c, Bin::And, a, within))
+        } else {
+            let whole = self.s.m.i32(!3);
+            let a = self.s.m.bin(c, Bin::And, a, whole);
+            (self.s.m.bin(c, Bin::Add, at, a), self.s.m.undef(self.s.t.i32))
+        };
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
         let r = self.s.op(
@@ -10782,13 +10835,17 @@ impl<'a> Lower<'a> {
     /// (`None`) at an offset the code computes. A view the code does not
     /// load from a fixed place in its table is not noted.
     fn note_constants(&mut self, src: &Source, end: Option<u32>) {
-        let Some(place) = self.table_place(src) else {
-            return;
-        };
-        let e = self.constant_reads.entry(place).or_insert((0, 0));
-        match end {
-            Some(end) => e.0 = e.0.max(end),
-            None => e.1 += 1,
+        // Include both candidates of a selection so the host can also pad a short table
+        // with a null pair for a constant chosen on only one path.
+        for leaf in src.leaves() {
+            let Some(place) = self.table_place(leaf) else {
+                continue;
+            };
+            let e = self.constant_reads.entry(place).or_insert((0, 0));
+            match end {
+                Some(end) => e.0 = e.0.max(end),
+                None => e.1 += 1,
+            }
         }
     }
 
@@ -15236,14 +15293,14 @@ impl<'a> Lower<'a> {
                 self.note_constants(src, None);
             }
             let h = match placed {
-                Some((h, _)) => h,
+                Some(placed) => placed.h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
+                    Some(placed) => self.constants_dword(placed, a),
                     None => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);

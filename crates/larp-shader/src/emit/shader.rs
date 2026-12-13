@@ -196,6 +196,12 @@ pub fn mesh_report_slot() -> u32 {
     heap_view_slot() + 2
 }
 
+/// The view-heap slot of the view of the same memory as [`heap_view_slot`]'s in elements of 16 bytes, a row of constants
+/// each: four past it, the same in every shader translated under one limit.
+pub fn heap_rows_slot() -> u32 {
+    heap_view_slot() + 4
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
