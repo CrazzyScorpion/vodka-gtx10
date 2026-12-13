@@ -79,6 +79,7 @@ pub mod device;
 mod draw;
 mod drivercache;
 mod mesh_fallback;
+mod mesh_headers;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

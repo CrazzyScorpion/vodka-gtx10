@@ -380,6 +380,13 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = compute(device, &root, source)?;
+    Ok(Clamp { root, pso })
+}
+
+/// The compute pipeline of the HLSL `source`'s `main` with the root signature `root`.
+pub(crate) fn compute(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -387,7 +394,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("clamp"),
+            s!("layer"),
             None,
             None,
             s!("main"),
@@ -407,25 +414,23 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("a compute shader of the layer's did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
 }
 

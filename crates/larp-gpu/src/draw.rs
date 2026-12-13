@@ -6354,7 +6354,9 @@ impl State {
         // Include header writes and the transition for reading in the dispatch interval.
         crate::cardzones::mesh_phase(list, crate::cardzones::MESH_DISPATCH);
         // SAFETY: an open list; the buffer is in the common state between batches and runs.
-        unsafe { mf::batch_begin(&list.list7, committed, w, &headers) };
+        if unsafe { mf::batch_begin(list, committed, w, &headers) } {
+            self.host_compute_lost();
+        }
         // The dispatches. A run whose compute bind fails is not drawn.
         let mut dispatched = vec![false; runs.len()];
         for i in 0..runs.len() {

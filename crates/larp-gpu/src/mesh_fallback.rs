@@ -39,7 +39,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
@@ -630,15 +631,18 @@ pub(crate) fn counts_text(frames: f64) -> String {
 /// With `w`, the headers (host addresses) are in the windows, which go
 /// through the same states while the buffer goes straight to its unordered
 /// state; the windows are left alone in a batch with no indirect run.
+/// Whether the list's compute root signature and pipeline were replaced: the headers were written by a dispatch
+/// (`crate::mesh_headers`), as they are unless it cannot be recorded.
 ///
 /// # Safety
 /// An open list; the buffer (and the windows) live and in the common state.
 pub(crate) unsafe fn batch_begin(
-    list: &ID3D12GraphicsCommandList7,
+    host_list: &crate::host::HostList,
     b: Option<&MeshBuffer>,
     w: Option<&Windows>,
     headers: &[(u64, u32, bool)],
-) {
+) -> bool {
+    let list: &ID3D12GraphicsCommandList7 = &host_list.list7;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -647,12 +651,23 @@ pub(crate) unsafe fn batch_begin(
         if headers.is_empty() {
             let b = b.expect("direct batch needs a buffer");
             list.ResourceBarrier(&[transition(&b.resource, common, unordered)]);
-            return;
+            return false;
+        }
+        let unordered_all = || {
+            let mut barriers = w.map_or_else(Default::default, |w| w.transitions(common, unordered));
+            barriers.extend(b.map(|b| transition(&b.resource, common, unordered)));
+            list.ResourceBarrier(&barriers);
+        };
+        if crate::mesh_headers::write(host_list, headers, unordered_all) {
+            // The runs' groups add to them.
+            let wait = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            list.ResourceBarrier(&[wait]);
+            return true;
         }
         let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = headers
             .iter()
             .flat_map(|&(va, max_primitives, indexed)| {
-                draw_header(max_primitives, indexed).into_iter().take(if indexed { 5 } else { 4 })
+                draw_header(max_primitives, indexed).into_iter().take(header_len(indexed))
                     .enumerate()
                     .map(move |(k, value)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: va + 4 * k as u64, Value: value })
             })
@@ -675,6 +690,7 @@ pub(crate) unsafe fn batch_begin(
             }
         }
     }
+    false
 }
 
 /// After a batch's last dispatch: the buffer readable by the draws (and by
@@ -1016,8 +1032,13 @@ pub(crate) struct MeshRun<'a> {
 
 /// DrawIndexedInstanced has five dwords, including the signed base vertex.
 /// The index pass raises IndexCount, the full pass raises InstanceCount.
-fn draw_header(max_primitives: u32, indexed: bool) -> [u32; 5] {
+pub(crate) fn draw_header(max_primitives: u32, indexed: bool) -> [u32; 5] {
     if indexed { [0, 1, 0, 0, 0] } else { [max_primitives * 3, 0, 0, 0, 0] }
+}
+
+/// How many of [`draw_header`]'s dwords the draw reads: what follows them in a plain run is its groups'.
+pub(crate) fn header_len(indexed: bool) -> usize {
+    if indexed { 5 } else { 4 }
 }
 
 /// Where the draw of a batched indirect run takes its count of commands from: its group count, in
@@ -1049,8 +1070,8 @@ pub(crate) unsafe fn bind_indices(list: &ID3D12GraphicsCommandList, va: u64, byt
 
 #[test]
 fn draw_headers_start_empty_and_keep_the_fixed_argument() {
-    assert_eq!(draw_header(32, false), [96, 0, 0, 0, 0]);
-    assert_eq!(draw_header(32, true), [0, 1, 0, 0, 0]);
+    assert_eq!(draw_header(32, false)[..header_len(false)], [96, 0, 0, 0]);
+    assert_eq!(draw_header(32, true)[..header_len(true)], [0, 1, 0, 0, 0]);
     assert_ne!(read_state(false), read_state(true));
 }
 
