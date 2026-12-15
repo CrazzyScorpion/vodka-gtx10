@@ -5,8 +5,8 @@
 //! its stage's list (the lists' scratch memory, `crate::host`), the slot's shift in the view heap's
 //! table (`crate::descriptor::host`), then the bytes. Where the host has GPU upload heaps
 //! (`Host::card_mapped_buffer`: a large BAR) the first two are in the card's memory, mapped. A card
-//! without one read them in the PC's: on a GTX 1080 a load there takes 650 ns against 210 in its own
-//! memory, and a batch of small dispatches took twice as long.
+//! without one read them in the PC's memory, where each of these dependent loads waits longer (about
+//! three times as long, measured once on a GTX 1080).
 //!
 //! On such a card ([`on`]) the buffer shaders see is in the card's memory and the CPU writes another,
 //! in upload memory: what it wrote goes up on the copy queue ahead of the submission whose lists read
@@ -25,7 +25,8 @@ pub(crate) fn on(host: &Host) -> bool {
     !host.card_mapped_supported() && !crate::host::on_wine() && asked()
 }
 
-/// `LARP_CARD_TABLES=0` leaves them in upload memory (to measure one against the other).
+/// `LARP_CARD_TABLES=0` (or `off`) leaves them in upload memory, as before: the way back if the
+/// card's copy misbehaves on some host.
 fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_CARD_TABLES").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
@@ -160,29 +161,6 @@ pub(crate) fn changed(copies: &mut Vec<CopyUp>) -> Held {
         });
     }
     Held(held)
-}
-
-/// Since the last report: the copies sent for the tables and their bytes, of the lists' scratch
-/// memory and of the tables by slot.
-static SENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// Counts `copies` sent, the first `scratch` of them of scratch memory.
-pub(crate) fn sent(copies: &[CopyUp], scratch: usize) {
-    for (i, copies) in [&copies[..scratch], &copies[scratch..]].into_iter().enumerate() {
-        SENT[2 * i].fetch_add(copies.len() as u64, Ordering::Relaxed);
-        SENT[2 * i + 1].fetch_add(copies.iter().map(|c| c.len).sum(), Ordering::Relaxed);
-    }
-}
-
-/// The report's line (`LARP_CARD_TIMES`).
-pub(crate) fn report(frames: f64) {
-    let [lists, list_bytes, pages, page_bytes] = [0, 1, 2, 3].map(|i| SENT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    tracing::info!(
-        "tables sent to the card's memory (LARP_CARD_TIMES), per frame over {frames:.0} frames: of the lists' scratch \
-         memory {lists:.1} pieces, {:.3} MB; of the tables by slot {pages:.1} runs of pages, {:.3} MB",
-        list_bytes / 1e6,
-        page_bytes / 1e6,
-    );
 }
 
 /// A page of [`Pages`].

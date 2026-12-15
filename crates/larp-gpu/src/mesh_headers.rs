@@ -1,9 +1,9 @@
 //! The headers of a mesh batch's indirect runs (`crate::mesh_fallback`), written by one small dispatch.
 //!
 //! Each run's header is the arguments of its draw, empty until the run's groups add their count to it. Written
-//! as immediate values in the command list they cost the card's front end 32 ns a dword on a GTX 1080, one after
-//! the other with every unit waiting: 8.2 us for the headers of 51 runs, against 1.5 us for a dispatch that
-//! writes them all.
+//! as immediate values in the command list, they go through the card's front end one dword after the other with
+//! every unit waiting; one dispatch writes them all at once (several times faster for a batch's headers,
+//! measured once on a GTX 1080).
 
 use std::ops::Range;
 

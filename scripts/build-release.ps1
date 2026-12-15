@@ -233,7 +233,7 @@ $shaderFiles = foreach ($source in $sources) {
 }
 
 # The light shadow passes include the shared trace: apps/larp/build.rs also builds each without
-# ray queries into no-rt/, which a host without inline ray queries (GTX 10/16) runs in their
+# ray queries into no-rt/, which a host without inline ray queries (a GTX 10 card) runs in their
 # place (shader_replace.rs, File::no_rt). Without it their dispatches are dropped.
 $noRtShaderFiles = @(foreach ($source in ($sources | Where-Object Extension -EQ '.hlsl')) {
     $traces = Get-Content -LiteralPath $source.FullName |

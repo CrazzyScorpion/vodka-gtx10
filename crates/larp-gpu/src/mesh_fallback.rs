@@ -1,33 +1,30 @@
-//! The mesh fallback (a host without mesh shaders, after PR 2581) as
-//! it is recorded on a command list: the mesh program as compute writing each
-//! group's outputs to the mesh buffer (`larp_shader::emit::MESH_OUT_BYTES`),
+//! The mesh fallback (a host without mesh shaders; after pull request 2581 by
+//! qhukz13, see the README's credits) as it is recorded on a command list:
+//! the mesh program as compute writing each group's outputs to the mesh
+//! buffer (`larp_shader::emit::MESH_OUT_BYTES`),
 //! then a triangle list drawn from them through the pass-through vertex shader
 //! (`larp_shader::emit::mesh_vs`). The draw path binds the pipelines and their
 //! root arguments, the mesh buffer's among them (`crate::draw`); what is
 //! recorded between and after them is here.
 //!
-//! The buffer holds [`MeshBuffer::slots`] slots of [`SLOT_BYTES`] each, the
-//! bytes the shaders expect the whole buffer to have (their root arguments
+//! The buffer holds [`SLOTS`] slots (one when the card has no room for
+//! them) of [`SLOT_BYTES`] each, the bytes the shaders expect the whole buffer to have (their root arguments
 //! are bound at a run's address in it, and they address from there). Runs go
 //! in batches (`crate::draw::State::flush_mesh_batch_for`): nothing of a run
 //! is recorded at the title's dispatch; at the batch's flush the indirect
 //! runs' headers are written in one go ([`batch_begin`]), the batch's mesh
 //! programs are dispatched one after the other, each into its own part of the
 //! buffer, then the buffer is made readable once and their draws follow one
-//! after the other. One run of the old kind costs three barriers (four for an
+//! after the other. A run by itself costs three barriers (four for an
 //! indirect one) and a switch from compute to graphics and back; a batch
-//! costs three barriers (four with indirect runs) and one switch, which on a
-//! GTX 10 card (which cannot run compute and graphics at once) is most of a
-//! run's cost. One batch in [`SAMPLE_EVERY`] with indirect runs copies their
+//! costs three barriers (four with indirect runs) and one switch. One batch in [`SAMPLE_EVERY`] with indirect runs copies their
 //! group counts back ([`sampler`]): the frame line says what their groups
 //! took, the measure for how much room an indirect run needs.
 //!
-//! Packed ([`packing`], unless `LARP_MESH_PACK` is off), a run takes only the
-//! bytes its groups write ([`footprint`]: the header and a slot a group,
-//! rounded up to [`PACK_ALIGN`]), so a batch holds as many runs as the buffer
-//! has room for; a run of unknown group count (an indirect dispatch) takes a
-//! whole slot. Not packed, every run takes a whole slot and a batch holds
-//! [`MeshBuffer::slots`] runs. With the [`windows`] (tiled resources tier 2,
+//! A batched run takes only the bytes its groups write ([`footprint`]: the
+//! header and a slot a group, rounded up to [`PACK_ALIGN`]), so a batch holds
+//! as many runs as the buffer has room for; a run of unknown group count (an
+//! indirect dispatch) takes a whole slot. With the [`windows`] (tiled resources tier 2,
 //! unless `LARP_MESH_WINDOWS` is 0), a batched indirect run takes a window of
 //! a reserved buffer instead, a slot's worth of address with half a slot of
 //! memory behind it, so a batch holds as many of them as there are windows.
@@ -109,25 +106,22 @@ pub(crate) fn trail() -> String {
 /// for ([`larp_shader::emit::MESH_OUT_BYTES`]).
 pub(crate) const SLOT_BYTES: u64 = larp_shader::emit::MESH_OUT_BYTES as u64;
 
-/// The most slots the buffer gets (`LARP_MESH_SLOTS`).
-pub(crate) const SLOTS_MOST: u32 = 8;
+/// The slots the buffer gets: two, or one when the card has no room for them.
+pub(crate) const SLOTS: u32 = 2;
 
 /// A packed run's bytes are rounded up to this: the header's size, so every
 /// run's root views are bound at an address aligned as the buffer's own.
 pub(crate) const PACK_ALIGN: u64 = larp_shader::emit::MESH_OUT_HEADER as u64;
 
 /// The device-local buffer mesh programs run as compute write to, made
-/// once: [`MeshBuffer::slots`] slots of [`SLOT_BYTES`]. It starts and ends
+/// once: [`SLOTS`] slots of [`SLOT_BYTES`], or one. It starts and ends
 /// each use in the common state.
 pub(crate) struct MeshBuffer {
     pub(crate) resource: ID3D12Resource,
     /// The buffer's host address (its first byte's).
     pub(crate) va: u64,
-    /// Its bytes: `slots` of [`SLOT_BYTES`].
+    /// Its bytes: its slots' (two, or one when the card had no room for them) of [`SLOT_BYTES`].
     pub(crate) bytes: u64,
-    /// The slots it holds: `LARP_MESH_SLOTS` (1 to 8, 2 unless set), or 1
-    /// when the card had no room for them.
-    pub(crate) slots: u32,
 }
 
 impl MeshBuffer {
@@ -137,15 +131,6 @@ impl MeshBuffer {
     pub(crate) fn va_at(&self, offset: u64) -> u64 {
         self.va + offset
     }
-}
-
-/// `LARP_MESH_SLOTS`: the slots asked for, 1 to [`SLOTS_MOST`]; 2 unless set (on a GTX 1080 no
-/// batch ended for want of room in them).
-fn slots_asked() -> u32 {
-    std::env::var("LARP_MESH_SLOTS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(2, |n| n.clamp(1, SLOTS_MOST))
 }
 
 /// Whether the variable `name` is set to `0`, `off`, `false` or `no` (any
@@ -160,45 +145,14 @@ fn batch_asked() -> bool {
     !turned_off("LARP_MESH_BATCH")
 }
 
-/// `LARP_MESH_BATCH_STORES`: whether runs of pipelines that store (through views or by
-/// address) go in batches too; on unless turned off as [`batch_asked`]. Their draws then come
-/// after the batch's later dispatches, as every batched run's do: what those read of the
-/// stores had no ordering the title could count on without a barrier between (D3D12 orders
-/// unordered access between draws and dispatches only by barriers), and a barrier of the
-/// title's ends the batch.
-pub(crate) fn batch_stores() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !turned_off("LARP_MESH_BATCH_STORES"))
-}
-
-/// `LARP_MESH_SKIP_EMPTY`: whether a batched indirect run's draw takes its header's group count
-/// as its count of commands, so a run with no group (a third or more of them) draws no command;
-/// on unless turned off as [`batch_asked`]. (The draw's count buffer is the dispatch's own result.)
-pub(crate) fn skip_empty() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !turned_off("LARP_MESH_SKIP_EMPTY"))
-}
-
-/// `LARP_MESH_PACK`: as [`batch_asked`].
-fn pack_asked() -> bool {
-    !turned_off("LARP_MESH_PACK")
-}
-
-/// Whether batched runs are packed (module comment): on with batches
-/// unless `LARP_MESH_PACK` turns it off.
-pub(crate) fn packing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pack_asked() && batching())
-}
-
 /// The bytes of the buffer a run of `groups` groups of a mesh program with
 /// `layout` takes from where its root views are bound: the header, then a
 /// slot a group (groups from the cap on share the sink slot after the last:
 /// `MeshOut::groups_cap`), rounded up to [`PACK_ALIGN`]; a whole slot for a
 /// run of unknown group count (an indirect dispatch), or when runs are not
-/// packed. Never more than a slot: the program addresses within one.
+/// batched. Never more than a slot: the program addresses within one.
 pub(crate) fn footprint(layout: &larp_shader::emit::MeshOut, groups: Option<u32>) -> u64 {
-    let Some(groups) = groups.filter(|_| packing()) else {
+    let Some(groups) = groups.filter(|_| batching()) else {
         return SLOT_BYTES;
     };
     let slots = u64::from(groups.min(layout.groups_cap().saturating_add(1)));
@@ -213,7 +167,7 @@ pub(crate) fn buffer() -> Option<&'static MeshBuffer> {
     BUFFER
         .get_or_init(|| {
             let host = crate::host::host()?;
-            let mut slots = slots_asked();
+            let mut slots = SLOTS;
             let b = loop {
                 let size = u64::from(slots) * SLOT_BYTES;
                 if let Some(b) = host.uav_buffer(crate::hostmem::Pool::Geometry, size) {
@@ -225,22 +179,21 @@ pub(crate) fn buffer() -> Option<&'static MeshBuffer> {
                 tracing::warn!(
                     slots,
                     mib = size >> 20,
-                    "mesh fallback: the card has no room for the mesh buffer's slots; one slot, runs not batched"
+                    "mesh fallback: the card has no room for the mesh buffer's slots; one slot"
                 );
                 slots = 1;
             };
             let bytes = u64::from(slots) * SLOT_BYTES;
-            let batched = batch_asked() && (slots >= 2 || pack_asked());
+            let batched = batch_asked();
             tracing::info!(
                 slots,
                 mib = bytes >> 20,
                 batched,
-                packed = batched && pack_asked(),
                 "mesh fallback: the mesh buffer (mesh programs run as compute)"
             );
             // SAFETY: a live buffer.
             let va = unsafe { b.GetGPUVirtualAddress() };
-            Some(MeshBuffer { resource: b, va, bytes, slots })
+            Some(MeshBuffer { resource: b, va, bytes })
         })
         .as_ref()
 }
@@ -251,22 +204,17 @@ pub(crate) fn buffer() -> Option<&'static MeshBuffer> {
 /// [`Windows::backed`] bytes of each with card memory behind them and the
 /// rest unmapped. An indirect run's group count is on the card only; in a
 /// window its groups write where they would in a slot of the buffer, and
-/// those past the memory (none of the sampled runs: up to 18.7 MiB) are
+/// those past the memory ([`window_mib_asked`]) are
 /// dropped, as writes to unmapped tiles are from tiled resources tier 2
 /// (reads of them give zeros: a dropped group draws nothing). So a batch
 /// holds as many indirect runs as windows, for half the memory each
 /// instead of a whole slot of the buffer. Starts and ends each batch in the
 /// common state, as the buffer does.
 ///
-/// Beside those, [`Windows::small`] small windows (the same address apart, [`Windows::small_backed`]
-/// bytes of memory each) take the runs of mesh programs whose sampled runs never wrote more than
-/// a quarter of one ([`MeshSizes`]): most indirect runs write a few KiB or nothing, and a window of a
-/// large one's memory for each made the windows run out long before the runs did.
-///
 /// The windows lie in reserved buffers of at most [`WINDOWS_A_PART`] windows each (4 GiB of
-/// address): with more in one buffer (96 windows, 6 GiB), runs in windows past its first 4 GiB
-/// drew spikes and with 200 the whole picture broke on a GTX 1080, as if an offset into the
-/// buffer were cut to 32 bits on the way (the draws' arguments are read at such an offset). A
+/// address): with more in one buffer, runs in windows past its first 4 GiB drew broken geometry
+/// on a GTX 1080 (driver 582.78), as if an offset into the buffer were cut to 32 bits on the way
+/// (the draws' arguments are read at such an offset). A
 /// window's offset ([`Windows::offset`]) still counts across all of them; [`Windows::va_at`] and
 /// [`Windows::resource_at`] find its buffer.
 pub(crate) struct Windows {
@@ -275,13 +223,10 @@ pub(crate) struct Windows {
     vas: Vec<u64>,
     /// The windows' memory, held for the process.
     _spans: Vec<crate::sparse::Span>,
-    /// The large windows (the first `count`).
+    /// The windows.
     pub(crate) count: u32,
-    /// The bytes with memory at the start of each large window.
+    /// The bytes with memory at the start of each window.
     pub(crate) backed: u64,
-    /// The small windows (after the large ones), and the memory at the start of each.
-    pub(crate) small: u32,
-    pub(crate) small_backed: u64,
 }
 
 /// The most windows one reserved buffer holds ([`Windows`]): 4 GiB of address.
@@ -326,23 +271,13 @@ impl Windows {
         self.parts.iter().map(|p| transition(p.resource(), before, after)).collect()
     }
 
-    /// The byte offset of window `k`, counted across the windows (the large ones first).
+    /// The byte offset of window `k`, counted across the windows.
     pub(crate) fn offset(k: u32) -> u64 {
         u64::from(k) * SLOT_BYTES
     }
-
-    /// The byte offset of small window `k`.
-    pub(crate) fn small_offset(&self, k: u32) -> u64 {
-        Self::offset(self.count + k)
-    }
-
-    /// The memory behind the window at byte offset `offset` (a window's start).
-    pub(crate) fn backed_at(&self, offset: u64) -> u64 {
-        if offset / SLOT_BYTES < u64::from(self.count) { self.backed } else { self.small_backed }
-    }
 }
 
-/// `LARP_MESH_WINDOWS`: how many (large) windows ([`Windows`]), 0 for none (indirect runs then
+/// `LARP_MESH_WINDOWS`: how many windows ([`Windows`]), 0 for none (indirect runs then
 /// take a slot of the buffer each); 24 unless set, at most 256.
 fn windows_asked() -> u32 {
     std::env::var("LARP_MESH_WINDOWS")
@@ -357,72 +292,22 @@ fn mib_asked(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |n| 1 << n.clamp(1, 32).ilog2())
 }
 
-/// `LARP_MESH_WINDOW_MIB`: the memory behind each large window in MiB, 32 unless set (a run that
-/// needs more loses the rest of its geometry, and sampled ones took up to 18.7 MiB): a power of
-/// two from 1 to 32 (others rounded down), so a window's memory is whole chunks of the reserved
-/// buffer (windows start [`SLOT_BYTES`] apart) and pieces of the heaps (at most 32 MiB).
+/// The memory behind each window in MiB unless `LARP_MESH_WINDOW_MIB` says otherwise.
+const WINDOW_MIB: u64 = 32;
+
+/// `LARP_MESH_WINDOW_MIB`: the memory behind each window in MiB, [`WINDOW_MIB`] unless set (a run
+/// that needs more loses the rest of its geometry): a power of two from 1 to 32 (others rounded
+/// down), so a window's memory is whole chunks of the reserved buffer (windows start
+/// [`SLOT_BYTES`] apart) and pieces of the heaps (at most 32 MiB).
 fn window_mib_asked() -> u64 {
-    mib_asked("LARP_MESH_WINDOW_MIB", 32)
+    mib_asked("LARP_MESH_WINDOW_MIB", WINDOW_MIB)
 }
 
-/// The largest indirect run sampled on a GTX 1080 so far: 1,475 groups, 19,175 KiB.
+/// The largest indirect run the frame line's samples showed on a GTX 1080: 30,690 KiB.
 #[cfg(test)]
 #[test]
 fn a_window_holds_the_largest_sampled_run() {
-    assert!(window_mib_asked() << 20 >= 19_175 << 10);
-}
-
-/// `LARP_MESH_SMALL_WINDOWS`: how many small windows ([`Windows::small`]), 0 for none; none
-/// unless set, at most 512. Off by default: on a GTX 1080 they cut a fifth of the batches and
-/// cost fps (10.5 to 9.6 in the same place, 64 large windows beside 160 small ones), and a
-/// program's runs are not steady enough in size (now and then one passed a small window's
-/// memory after 32 small samples).
-fn small_windows_asked() -> u32 {
-    std::env::var("LARP_MESH_SMALL_WINDOWS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(0, |n| n.min(512))
-}
-
-/// `LARP_MESH_SMALL_WINDOW_MIB`: the memory behind each small window in MiB, 2 unless set (as
-/// [`window_mib_asked`], at most the large windows').
-fn small_window_mib_asked() -> u64 {
-    mib_asked("LARP_MESH_SMALL_WINDOW_MIB", 2)
-}
-
-/// What a mesh program's sampled indirect runs wrote (`crate::pipeline::host::MeshCompute`): the
-/// most bytes from where its views are bound (the low [`SIZES_BYTES_BITS`] bits), how many runs
-/// were sampled (saturating, the next 16), and whether one wrote more than a quarter of a small
-/// window ([`SIZES_LARGE`]: its runs take large windows from then on, whatever comes after).
-/// Its runs take small windows once [`SMALL_AFTER`] were sampled and none was large
-/// ([`MeshSizes::small`]). Until then, and for programs too rare to be sampled that often, they
-/// take large windows as every indirect run did before.
-#[derive(Default)]
-pub(crate) struct MeshSizes(AtomicU64);
-
-const SIZES_BYTES_BITS: u32 = 40;
-const SIZES_LARGE: u64 = 1 << 63;
-/// Sampled runs of a mesh program before its runs take small windows.
-const SMALL_AFTER: u64 = 32;
-
-impl MeshSizes {
-    /// One sampled run wrote `bytes`; `small_backed`: a small window's memory.
-    fn note(&self, bytes: u64, small_backed: u64) {
-        let mask = (1u64 << SIZES_BYTES_BITS) - 1;
-        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            let most = (v & mask).max(bytes.min(mask));
-            let samples = ((v >> SIZES_BYTES_BITS) & 0xffff).saturating_add(1).min(0xffff);
-            let large = v & SIZES_LARGE != 0 || bytes > small_backed / 4;
-            Some(most | samples << SIZES_BYTES_BITS | if large { SIZES_LARGE } else { 0 })
-        });
-    }
-
-    /// Whether its runs take small windows of `small_backed` bytes.
-    pub(crate) fn small(&self, small_backed: u64) -> bool {
-        let v = self.0.load(Ordering::Relaxed);
-        let mask = (1u64 << SIZES_BYTES_BITS) - 1;
-        v & SIZES_LARGE == 0 && (v >> SIZES_BYTES_BITS) & 0xffff >= SMALL_AFTER && v & mask <= small_backed / 4
-    }
+    assert!(WINDOW_MIB << 20 >= 30_690 << 10);
 }
 
 /// The windows for batched indirect runs ([`Windows`]), made at the first ask; `None` with
@@ -437,34 +322,29 @@ pub(crate) fn windows() -> Option<&'static Windows> {
                 return None;
             }
             let backed = window_mib_asked() << 20;
-            let small = small_windows_asked();
-            let small_backed = (small_window_mib_asked() << 20).min(backed);
-            // The chunk: the smaller window's memory (a large window's is whole chunks of it).
-            let chunk = if small > 0 { small_backed } else { backed };
-            let total = count + small;
-            let parts: Option<Vec<_>> = (0..total.div_ceil(WINDOWS_A_PART))
+            let parts: Option<Vec<_>> = (0..count.div_ceil(WINDOWS_A_PART))
                 .map(|p| {
-                    let n = (total - p * WINDOWS_A_PART).min(WINDOWS_A_PART);
+                    let n = (count - p * WINDOWS_A_PART).min(WINDOWS_A_PART);
                     crate::sparse::Sparse::new(
                         u64::from(n) * SLOT_BYTES,
-                        chunk,
+                        backed,
                         D3D12_RESOURCE_STATE_COMMON,
                         crate::sparse::Class::Geometry,
                     )
                 })
                 .collect();
             let Some(parts) = parts else {
-                tracing::warn!(count, small, "mesh fallback: no reserved buffer for indirect runs' windows; each takes a slot of the mesh buffer");
+                tracing::warn!(count, "mesh fallback: no reserved buffer for indirect runs' windows; each takes a slot of the mesh buffer");
                 return None;
             };
-            let spans: Option<Vec<_>> = (0..total)
+            let spans: Option<Vec<_>> = (0..count)
                 .map(|k| {
                     let (part, at) = Windows::part(Windows::offset(k));
-                    parts[part].span(at, if k < count { backed } else { small_backed })
+                    parts[part].span(at, backed)
                 })
                 .collect();
             let Some(spans) = spans else {
-                tracing::warn!(count, small, mib = backed >> 20, "mesh fallback: no memory for indirect runs' windows; each takes a slot of the mesh buffer");
+                tracing::warn!(count, mib = backed >> 20, "mesh fallback: no memory for indirect runs' windows; each takes a slot of the mesh buffer");
                 return None;
             };
             // SAFETY: live buffers.
@@ -472,30 +352,26 @@ pub(crate) fn windows() -> Option<&'static Windows> {
             tracing::info!(
                 count,
                 mib_each = backed >> 20,
-                small,
-                small_mib_each = small_backed >> 20,
                 buffers = parts.len(),
-                mib = (u64::from(count) * backed + u64::from(small) * small_backed) >> 20,
-                "mesh fallback: windows for batched indirect runs (a reserved buffer, the start of each window mapped; \
-                 small ones for mesh programs whose sampled runs stay small)"
+                mib = (u64::from(count) * backed) >> 20,
+                "mesh fallback: windows for batched indirect runs (a reserved buffer, the start of each window mapped)"
             );
-            Some(Windows { parts, vas, _spans: spans, count, backed, small, small_backed })
+            Some(Windows { parts, vas, _spans: spans, count, backed })
         })
         .as_ref()
 }
 
-/// Whether mesh runs go in batches (module comment): on unless
-/// `LARP_MESH_BATCH` turns it off, with two or more slots or packed runs
-/// (one slot holds one unpacked run: nothing to batch).
+/// Whether mesh runs go in batches (module comment): on with the mesh buffer
+/// unless `LARP_MESH_BATCH` turns it off.
 pub(crate) fn batching() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| batch_asked() && buffer().is_some_and(|b| b.slots >= 2 || pack_asked()))
+    *ON.get_or_init(|| batch_asked() && buffer().is_some())
 }
 
 /// Per frame line ([`counts_text`]): the title's mesh dispatches that
-/// reached the fallback; batches flushed and runs pushed in them; runs of
-/// the old kind (not batched: an occlusion query open, or a pipeline that
-/// stores while [`batch_stores`] is off, counted apart too); batches flushed with no run drawn; runs
+/// reached the fallback; batches flushed and runs pushed in them; runs by
+/// themselves (not batched; with an occlusion query open, counted apart
+/// too); batches flushed with no run drawn; runs
 /// of indirect dispatches; the bytes of the buffer the batches took and the
 /// most runs one held; then the batches' flushes by what called for them
 /// ([`WHY`], from [`WHY_FIRST`] on).
@@ -506,14 +382,12 @@ pub(crate) const SINGLE_RUNS: usize = 2;
 pub(crate) const EMPTY_BATCHES: usize = 3;
 pub(crate) const DISPATCHES: usize = 4;
 pub(crate) const SINGLE_QUERIES: usize = 5;
-pub(crate) const SINGLE_STORES: usize = 6;
-pub(crate) const INDIRECT_RUNS: usize = 7;
-pub(crate) const BATCH_BYTES: usize = 8;
-pub(crate) const BATCH_LARGEST: usize = 9;
-/// Indirect runs that took a small window ([`Windows::small`]).
-pub(crate) const SMALL_RUNS: usize = 10;
-pub(crate) const INDEXED: usize = 11;
-pub(crate) const WHY_FIRST: usize = 12;
+pub(crate) const INDIRECT_RUNS: usize = 6;
+pub(crate) const BATCH_BYTES: usize = 7;
+pub(crate) const BATCH_LARGEST: usize = 8;
+/// Runs of the hybrid path drawn indexed.
+pub(crate) const INDEXED: usize = 9;
+pub(crate) const WHY_FIRST: usize = 10;
 
 /// What a batch's flush was called for, as `crate::draw::State::flush_mesh_batch_for`
 /// is told: the index into [`WHY`].
@@ -524,19 +398,18 @@ pub(crate) const BARRIER: u8 = 3;
 pub(crate) const COPY: u8 = 4;
 pub(crate) const QUERY: u8 = 5;
 pub(crate) const TARGETS: u8 = 6;
-// (7, other viewports or scissors, is no longer a cause: they go with each run.)
-pub(crate) const HEAPS: u8 = 8;
-pub(crate) const END: u8 = 9;
-pub(crate) const LAYER: u8 = 10;
-pub(crate) const SINGLE: u8 = 11;
+pub(crate) const HEAPS: u8 = 7;
+pub(crate) const END: u8 = 8;
+pub(crate) const LAYER: u8 = 9;
+pub(crate) const SINGLE: u8 = 10;
 /// The batch's runs hit the mesh buffer's room (`mesh_batch_used` vs `b.bytes`),
 /// not the windows.
-pub(crate) const FULL_DIRECT: u8 = 12;
+pub(crate) const FULL_DIRECT: u8 = 11;
 /// The batch's runs hit the windows' room (`mesh_batch_windows` vs `w.count`),
 /// not the mesh buffer.
-pub(crate) const FULL_WINDOWS: u8 = 13;
+pub(crate) const FULL_WINDOWS: u8 = 12;
 /// The causes' names, by the constants above.
-pub(crate) const WHY: [&str; 14] = [
+pub(crate) const WHY: [&str; 13] = [
     "the buffer full",           // 0 FULL (batch run limit)
     "a draw of the title's",     // 1 DRAW
     "a dispatch",                // 2 DISPATCH
@@ -544,13 +417,12 @@ pub(crate) const WHY: [&str; 14] = [
     "a copy or clear",           // 4 COPY
     "a query",                   // 5 QUERY
     "other targets",             // 6 TARGETS
-    "other viewports or scissors", // 7 (no longer a cause)
-    "other descriptor heaps",    // 8 HEAPS
-    "the list's end",            // 9 END
-    "a pass of the layer's",     // 10 LAYER
-    "a run by itself",           // 11 SINGLE
-    "the direct buffer full",    // 12 FULL_DIRECT
-    "the windows full",          // 13 FULL_WINDOWS
+    "other descriptor heaps",    // 7 HEAPS
+    "the list's end",            // 8 END
+    "a pass of the layer's",     // 9 LAYER
+    "a run by itself",           // 10 SINGLE
+    "the direct buffer full",    // 11 FULL_DIRECT
+    "the windows full",          // 12 FULL_WINDOWS
 ];
 
 /// `n` more of [`COUNTS`]' `what`.
@@ -567,8 +439,8 @@ pub(crate) fn count_most(what: usize, n: u64) {
 /// nothing ran).
 pub(crate) fn counts_text(frames: f64) -> String {
     let counts = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let [batches, runs, single, empty, dispatches, queries, stores, indirect, bytes, largest] =
-        [BATCHES, BATCHED_RUNS, SINGLE_RUNS, EMPTY_BATCHES, DISPATCHES, SINGLE_QUERIES, SINGLE_STORES, INDIRECT_RUNS, BATCH_BYTES, BATCH_LARGEST]
+    let [batches, runs, single, empty, dispatches, queries, indirect, bytes, largest] =
+        [BATCHES, BATCHED_RUNS, SINGLE_RUNS, EMPTY_BATCHES, DISPATCHES, SINGLE_QUERIES, INDIRECT_RUNS, BATCH_BYTES, BATCH_LARGEST]
             .map(|i| counts[i]);
     if dispatches + batches + runs + single == 0 {
         return String::new();
@@ -587,19 +459,10 @@ pub(crate) fn counts_text(frames: f64) -> String {
         s.push_str(&format!(", {:.1} hybrid indexed", per(counts[INDEXED])));
     }
     if single > 0 {
-        s.push_str(&format!(
-            ", {:.1} one by one ({:.1} with queries open, {:.1} storing)",
-            per(single),
-            per(queries),
-            per(stores)
-        ));
+        s.push_str(&format!(", {:.1} one by one ({:.1} with queries open)", per(single), per(queries)));
     }
     if indirect > 0 {
         s.push_str(&format!(", {:.1} of indirect dispatches", per(indirect)));
-        let small = counts[SMALL_RUNS];
-        if small > 0 {
-            s.push_str(&format!(" ({:.1} of them in small windows)", per(small)));
-        }
     }
     if empty > 0 {
         s.push_str(&format!(", {:.1} batches with no draw", per(empty)));
@@ -783,14 +646,13 @@ pub(crate) unsafe fn batch_end(
 }
 
 /// An indirect run whose group count is sampled ([`batch_end`]): its offset (in the windows with
-/// them, else in the buffer), its program's bytes a group, the memory of its window (0: a slot of
-/// the buffer), and what its program's runs wrote, which the sample adds to ([`MeshSizes`]).
+/// them, else in the buffer), its program's bytes a group, and the memory of its window (0: a slot
+/// of the buffer).
 pub(crate) struct Sample {
     pub(crate) offset: u64,
     pub(crate) indexed: bool,
     pub(crate) group_bytes: u32,
     pub(crate) limit: u64,
-    pub(crate) sizes: Option<std::sync::Arc<MeshSizes>>,
 }
 
 impl Sampler {
@@ -810,13 +672,11 @@ impl Sampler {
         unsafe {
             let first = s.write.fetch_add(samples.len() as u64, Ordering::Relaxed);
             let now = sample_ms();
-            let mut sizes = s.sizes.lock().unwrap_or_else(|e| e.into_inner());
             for (k, sample) in samples.iter().enumerate() {
                 let at = (first + k as u64) % SAMPLE_RING;
                 s.indexed[at as usize].store(sample.indexed, Ordering::Relaxed);
                 s.group_bytes[at as usize].store(sample.group_bytes, Ordering::Relaxed);
                 s.limit[at as usize].store(sample.limit, Ordering::Relaxed);
-                sizes[at as usize].clone_from(&sample.sizes);
                 s.recorded[at as usize].store(now, Ordering::Relaxed);
                 let (resource, offset) = from(sample.offset);
                 list.CopyBufferRegion(&s.resource, at * 4, resource, offset + if sample.indexed { 0 } else { 4 }, 4);
@@ -856,9 +716,8 @@ pub(crate) struct Sampler {
     at: usize,
     group_bytes: Vec<std::sync::atomic::AtomicU32>,
     indexed: Vec<std::sync::atomic::AtomicBool>,
-    /// Each entry's window memory and its program's sizes ([`Sample`]).
+    /// Each entry's window memory ([`Sample`]).
     limit: Vec<AtomicU64>,
-    sizes: std::sync::Mutex<Vec<Option<std::sync::Arc<MeshSizes>>>>,
     /// When each entry's copy was recorded ([`sample_ms`]).
     recorded: Vec<AtomicU64>,
     write: AtomicU64,
@@ -904,7 +763,6 @@ pub(crate) fn sampler() -> Option<&'static Sampler> {
                 indexed: (0..SAMPLE_RING).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
                 group_bytes: (0..SAMPLE_RING).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
                 limit: (0..SAMPLE_RING).map(|_| AtomicU64::new(0)).collect(),
-                sizes: std::sync::Mutex::new(vec![None; SAMPLE_RING as usize]),
                 recorded: (0..SAMPLE_RING).map(|_| AtomicU64::new(0)).collect(),
                 write: AtomicU64::new(0),
                 read: AtomicU64::new(0),
@@ -937,17 +795,13 @@ fn samples_text() -> String {
     const BOUNDS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20];
     let mut bins = [0u64; BOUNDS.len() + 1];
     let (mut none, mut seen, mut most_groups, mut most_bytes) = (0u64, 0u64, 0u32, 0u64);
-    // Runs past their window's memory (their last groups dropped), with the windows; and the
-    // sampled programs' sizes, which decide what their runs take next (`MeshSizes`).
+    // Runs past their window's memory (their last groups dropped), with the windows.
     let w = windows();
-    let small_backed = w.map_or(0, |w| w.small_backed);
-    let mut sizes = s.sizes.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut past, mut past_small) = (0u64, 0u64);
+    let mut past = 0u64;
     for i in start..end {
         let at = (i % SAMPLE_RING) as usize;
         let group_bytes = s.group_bytes[at].swap(0, Ordering::Relaxed);
         let limit = s.limit[at].swap(0, Ordering::Relaxed);
-        let program = sizes[at].take();
         if group_bytes == 0 {
             continue;
         }
@@ -970,11 +824,6 @@ fn samples_text() -> String {
         } else { groups };
         seen += 1;
         let bytes = u64::from(larp_shader::emit::MESH_OUT_HEADER) + u64::from(groups) * u64::from(group_bytes);
-        if let Some(program) = &program
-            && small_backed > 0
-        {
-            program.note(bytes, small_backed);
-        }
         if groups == 0 {
             none += 1;
             continue;
@@ -984,10 +833,8 @@ fn samples_text() -> String {
         most_bytes = most_bytes.max(bytes);
         if limit > 0 && bytes > limit {
             past += 1;
-            past_small += u64::from(w.is_some_and(|w| limit < w.backed));
         }
     }
-    drop(sizes);
     if seen == 0 {
         return String::new();
     }
@@ -1003,18 +850,13 @@ fn samples_text() -> String {
         pct(bins[4]),
         pct(bins[5]),
         most_bytes >> 10,
-        w.map_or(String::new(), |w| format!(
-            "; past their window's memory {past} ({past_small} of them in a small one; windows {} MiB, small {} MiB)",
-            w.backed >> 20,
-            w.small_backed >> 20
-        )),
+        w.map_or(String::new(), |w| format!("; past their window's memory {past} (windows {} MiB)", w.backed >> 20)),
     )
 }
 
 /// One run of a mesh pipeline as compute and a triangle list, by itself:
-/// the kind batches replace (module comment), still taken while the
-/// title's occlusion queries are open on the list, or for a pipeline that
-/// stores while [`batch_stores`] is off.
+/// what batches replace (module comment), still taken while the title's
+/// occlusion queries are open on the list, or with batches off.
 pub(crate) struct MeshRun<'a> {
     pub(crate) indexed: bool,
     pub(crate) list: &'a ID3D12GraphicsCommandList,
@@ -1042,9 +884,10 @@ pub(crate) fn header_len(indexed: bool) -> usize {
 }
 
 /// Where the draw of a batched indirect run takes its count of commands from: its group count, in
-/// its header (the draw's arguments, at `at`), with `skip` ([`skip_empty`]); `None` without it.
-pub(crate) fn count_at(skip: bool, indexed: bool, at: u64) -> Option<u64> {
-    skip.then(|| if indexed { at } else { at + 4 })
+/// its header (the draw's arguments, at `at`), so a run with no group draws no command. (The draw's
+/// count buffer is the dispatch's own result.)
+pub(crate) fn count_at(indexed: bool, at: u64) -> u64 {
+    if indexed { at } else { at + 4 }
 }
 
 fn read_state(indexed: bool) -> D3D12_RESOURCE_STATES {
@@ -1076,13 +919,10 @@ fn draw_headers_start_empty_and_keep_the_fixed_argument() {
 }
 
 #[test]
-fn a_draw_counts_its_commands_by_its_group_count_or_names_no_count() {
+fn a_draw_counts_its_commands_by_its_group_count() {
     // The instance count of plain arguments, the first dword an indexed run's groups add to.
-    assert_eq!(count_at(true, false, 512), Some(516));
-    assert_eq!(count_at(true, true, 512), Some(512));
-    // No offset either: one without a buffer loses the list (0x80070057 when it closes).
-    assert_eq!(count_at(false, false, 512), None);
-    assert_eq!(count_at(false, true, 512), None);
+    assert_eq!(count_at(false, 512), 516);
+    assert_eq!(count_at(true, 512), 512);
 }
 
 impl MeshRun<'_> {

@@ -1,6 +1,6 @@
 //! The vertex shader that draws a mesh program run as compute on a host
-//! without mesh shaders (`D3D12-MESH-COMPUTE-FALLBACK`; ported from
-//! pull request 2581, qhukz13). The compute
+//! without mesh shaders (a GTX 10 card, for one; ported from pull request
+//! 2581 by qhukz13, see the README's credits). The compute
 //! variant ([`super::set_host_mesh_shaders`]) writes each group's vertices,
 //! primitive indices and per-primitive outputs to [`super::SLOT_MESH_OUT`]
 //! in its [`MeshOut`] layout; the draw that follows is a triangle list of

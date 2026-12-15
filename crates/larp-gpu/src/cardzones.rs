@@ -959,16 +959,6 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    // `LARP_CARD_TIMES_DUMP=<file>`: every kind, not only the heaviest forty, written over at each
-    // report (ms a frame, stretches a frame, the longest stretch in ms, the name; tab-separated),
-    // for sums by kind of work.
-    if let Some(path) = std::env::var_os("LARP_CARD_TIMES_DUMP").filter(|p| !p.is_empty()) {
-        let text: String = all
-            .iter()
-            .map(|(ms, n, longest, name)| format!("{ms:.4}\t{n:.2}\t{longest:.4}\t{name}\n"))
-            .collect();
-        let _ = std::fs::write(path, format!("frames\t{frames:.0}\n{text}"));
-    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -991,7 +981,6 @@ pub(crate) fn report() {
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
-    crate::cardtables::report(frames);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

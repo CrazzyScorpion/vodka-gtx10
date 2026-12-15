@@ -1725,10 +1725,10 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
-        // Barycentrics fallback: without D3D12 barycentrics (Pascal and older refuse every pixel
+        // Barycentrics fallback: without D3D12 barycentrics (a GTX 10 card refuses every pixel
         // shader that reads them) the translator reads the weights and the other vertices' values
-        // from inputs a geometry stage of ours writes (`larp_shader::emit::bary_gs`), after
-        // PR 2581. `LARP_BARY_FALLBACK=1` takes that path on any card.
+        // from inputs a geometry stage of ours writes (`larp_shader::emit::bary_gs`), after pull
+        // request 2581 by qhukz13. `LARP_BARY_FALLBACK=1` takes that path on any card.
         let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
         let barycentrics = device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
@@ -1742,7 +1742,7 @@ fn create() -> windows::core::Result<Host> {
             "host device: pixel shaders read barycentrics through a geometry stage: {}",
             !barycentrics || bary_forced
         );
-        // Mesh fallback: without mesh shaders at shader model 6.6 (Pascal and older) the
+        // Mesh fallback: without mesh shaders at shader model 6.6 (a GTX 10 card) the
         // translator writes mesh programs as compute, drawn through a vertex shader of ours
         // (`pipeline::host::MeshCompute`). `LARP_MESH_COMPUTE=1` takes that path on any card.
         let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
@@ -7483,10 +7483,8 @@ impl Host {
         for run in runs {
             run.scratch_up(&mut copies);
         }
-        let scratch = copies.len();
         let _held = crate::cardtables::changed(&mut copies);
         self.copy_send(number, &copies);
-        crate::cardtables::sent(&copies, scratch);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue

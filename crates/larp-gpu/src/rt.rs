@@ -265,8 +265,8 @@ fn raytracing_tier(device: &ID3D12Device) -> i32 {
 /// device is made, before any program is translated (`larp_shader::emit::set_host_inline_rt`).
 /// Without them the programs keep their walks and every ray misses, so the passes that trace
 /// still run and write a defined result (no hit: unshadowed, unoccluded, the sky's light)
-/// instead of being dropped and leaving garbage (GTX 10 and 16 series, whose driver gives tier
-/// 1.0 at most). The title's structure builder stays hooked and builds nothing, as without the
+/// instead of being dropped and leaving their output unwritten (a GTX 1080's driver gives tier
+/// 1.0). The title's structure builder stays hooked and builds nothing, as without the
 /// tier before. After larpcity/larp PR 1918.
 pub(crate) fn inline_rt(device: &ID3D12Device) -> bool {
     let tier = raytracing_tier(device);

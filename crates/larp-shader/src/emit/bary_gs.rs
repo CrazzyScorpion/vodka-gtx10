@@ -1,6 +1,6 @@
 //! The geometry shader that stands in for D3D12 barycentrics on a host
-//! without them (`D3D12-BARYCENTRICS-FALLBACK`; NVIDIA Pascal and older).
-//! Ported from pull request 2581 (qhukz13). Such a
+//! without them (a GTX 10 card, for one). Ported from pull request 2581 by
+//! qhukz13 (see the README's credits). Such a
 //! host refuses a pixel shader that reads `SV_Barycentrics` or calls
 //! `attributeAtVertex`, so the translator
 //! ([`super::set_host_barycentrics`]) has the pixel shader read ordinary

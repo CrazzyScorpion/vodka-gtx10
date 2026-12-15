@@ -411,7 +411,7 @@ impl Shader {
         self.hybrid.get_or_init(|| self.hybrid_pair().map(Box::new)).as_deref().cloned()
     }
 
-    /// The mesh fallback (a host without mesh shaders, after PR 2581): this mesh program
+    /// The mesh fallback (a host without mesh shaders, after pull request 2581): this mesh program
     /// seen as a compute stage (its translation there writes its outputs to
     /// [`larp_shader::emit::SLOT_MESH_OUT`]), and the pass-through vertex shader that draws what
     /// it wrote in front of the pixel shader `ps` (its stand-ins for barycentrics written there),

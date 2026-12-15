@@ -214,17 +214,6 @@ pub fn run(
     // with ray queries are not used (`larp_gpu::rt::inline_rt`).
     let inline_rt = rays && !larp_hle::modules::d3d12x::rt_switch_off();
     emit::set_host_inline_rt(inline_rt);
-    // A reusable DXIL dump needs the game's reserved heap slots. With the
-    // offline defaults, table constants can otherwise read descriptor 1.
-    // Keep ordinary cross-device translation independent of the local GPU.
-    if on("LARP_EMIT_GAME_LAYOUT") {
-        let (gpu, _) = device.as_ref().ok_or_else(|| anyhow::anyhow!("LARP_EMIT_GAME_LAYOUT requires --pipelines"))?;
-        larp_gpu::descriptor::configure_view_layout(&gpu.device);
-        let heap = emit::view_heap_limit();
-        let title = emit::view_title_limit();
-        anyhow::ensure!(title > 0 && title < heap, "could not probe gameplay descriptor limits");
-        println!("game layout  view_heap_limit={heap} view_title_limit={title}");
-    }
     if stand_ins || emit::mesh_as_compute() || !inline_rt {
         println!(
             "fallbacks    barycentrics through a geometry stage: {stand_ins}; mesh programs as compute: {}; every ray a \

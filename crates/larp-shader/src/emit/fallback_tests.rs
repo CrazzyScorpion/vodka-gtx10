@@ -1,7 +1,7 @@
-//! The fallbacks for hosts without mesh shaders or barycentrics (Pascal):
+//! The fallbacks for hosts without mesh shaders or barycentrics (GTX 10):
 //! mesh programs lowered as compute plus [`mesh_vs`], and pixel programs
 //! that read the barycentrics stand-ins a geometry stage writes
-//! ([`bary_gs`], [`rect_bary_gs`]), after PR 2581 (qhukz13).
+//! ([`bary_gs`], [`rect_bary_gs`]), after pull request 2581 by qhukz13.
 
 use super::container::{self, Psv, SigElement};
 use super::*;
@@ -303,8 +303,8 @@ fn places(name: &str, known: &dyn Fn(&str, &[Option<u32>]) -> Option<u32>) -> Ve
 }
 
 /// A mesh program run as compute keeps each dword of its vertices in a column of its own: the lanes of a wave, side by
-/// side, store side by side. (A vertex after the other, each lane stored to a line of memory of its own and a GTX 1080
-/// took in 10 GB/s of the 250 it can.) The vertex shader that draws them reads the same places.
+/// side, store side by side. (A vertex after the other, each lane stored to a line of memory of its own, far slower on a
+/// GTX 1080.) The vertex shader that draws them reads the same places.
 #[test]
 fn a_mesh_program_as_compute_keeps_each_dword_of_its_vertices_in_a_column() {
     // After the header, for each group: 32 vertices of a position, 32 primitives of an index word.
@@ -410,8 +410,8 @@ fn declares(dxil: &[u8], name: &str) -> bool {
 /// The title draws a mesh twice, for its depth and for its colours, with `DepthFunc = EQUAL`
 /// the second time: both programs have to reach the same position to the last bit. A mesh
 /// shader's output says which arithmetic that is (`Shader::finish`); as compute the position is
-/// stored like the rest, so no product and sum of the program may become one operation. (They
-/// did: black blotches on the player's skin and clothes, GTX 1080.)
+/// stored like the rest, so no product and sum of the program may become one operation.
+/// (Otherwise the EQUAL depth test drops pixels: flickering black spots.)
 #[test]
 fn a_mesh_program_as_compute_keeps_its_arithmetic_exact() {
     const FMAD: &str = "dx.op.tertiary.f32";
@@ -529,10 +529,10 @@ fn constant_loads(word: u32, computed: u32) -> (Vec<(Option<u32>, Option<u32>, O
     (loads, slots)
 }
 
-/// A pixel program of a host without mesh shaders (NVIDIA Pascal) reads the constants of a table's view as rows, through
+/// A pixel program of a host without mesh shaders (a GTX 10 card) reads the constants of a table's view as rows, through
 /// a structured view of 16-byte elements: the whole heap's at the row the list's word says, or the one the host made
 /// beside the raw view the word names. (A GTX 1080 fetches four dwords of such a view in two steps, of a raw one in four,
-/// and fetches them for each pixel: 12.8 ps a row of a pixel against 5.9.)
+/// and fetches them for each pixel.)
 #[test]
 fn a_pixel_program_reads_a_tables_constants_as_rows_without_mesh_shaders() {
     let [e0, e1] = [0xF800_180F, 0x0302_0100]; // exp mrt0 v0, v1, v2, v3 done vm
@@ -555,7 +555,7 @@ fn a_pixel_program_reads_a_tables_constants_as_rows_without_mesh_shaders() {
     assert_eq!(constant_loads(in_heap, 0x158), (rows(0x1234), vec![Some(heap_rows_slot())]));
     assert_eq!(constant_loads(77, 0x158), (rows(0), vec![Some(78)]));
     validate("constants as rows at a computed offset", &computed.dxil);
-    // A host with mesh shaders reads them as bytes, as ever.
+    // A host with mesh shaders reads them as bytes.
     lower::TEST_MESH_COMPUTE.set(Some(false));
     program(0x20, false);
     assert_eq!(constant_loads(in_heap, 0), (vec![(Some(0x1_2340 + 0x20), None, Some(15))], vec![Some(heap_view_slot())]));

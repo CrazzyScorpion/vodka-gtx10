@@ -339,9 +339,8 @@ pub(crate) struct Mesh {
 /// column of the slot, that dword of every vertex in order
 /// ([`MeshOut::vertex_column`]), and so have the primitives'. Lane n writes
 /// vertex n, so a wave's lanes write one run of memory at each store. A
-/// vertex after the other, each lane writes a few bytes of a line of its
-/// own: vertices of 100 bytes and more go into a GTX 1080's memory at 10 GB/s
-/// so, and at 250 in columns. (The index pass has no vertices, and its
+/// vertex after the other, each lane would write a few bytes of a line of its
+/// own, far slower on a GTX 1080. (The index pass has no vertices, and its
 /// primitives are an index buffer, one after the other.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshOut {

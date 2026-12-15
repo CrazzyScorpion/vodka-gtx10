@@ -468,8 +468,6 @@ pub(crate) struct State {
     mesh_batch_open: bool,
     mesh_batch_used: u64,
     mesh_batch_windows: u32,
-    /// The small windows the batch's indirect runs have (`crate::mesh_fallback::Windows::small`).
-    mesh_batch_small: u32,
     /// How many times [`State::flush_replay`] put the kept state on the list: a mesh batch's
     /// flush, which sets each run's dynamic state for its draw, learns from it that the list
     /// holds what `self` holds again.
@@ -2999,7 +2997,6 @@ impl State {
             mesh_batch_open,
             mesh_batch_used,
             mesh_batch_windows,
-            mesh_batch_small,
             set_agains: _,
             mesh_pool,
             mesh_slot_va,
@@ -3090,7 +3087,6 @@ impl State {
         *mesh_batch_open = false;
         *mesh_batch_used = 0;
         *mesh_batch_windows = 0;
-        *mesh_batch_small = 0;
         *mesh_slot_va = 0;
         #[cfg(feature = "diagnostics")]
         {
@@ -6135,7 +6131,7 @@ impl State {
             return false;
         };
         let footprint = crate::mesh_fallback::footprint(&mc.layout, Some(n));
-        if let Some(offset) = self.mesh_batch_slot(list, p, b, footprint, false, None) {
+        if let Some(offset) = self.mesh_batch_slot(list, b, footprint, false) {
             // Batched: the groups dispatched into the buffer at `offset` and drawn, both at
             // the flush.
             let run = self.mesh_batch_push(mc, offset, Some(n.min(mc.layout.groups_cap())));
@@ -6187,44 +6183,31 @@ impl State {
     /// (`crate::mesh_fallback::windows`) the offset of the next window in theirs; the batch
     /// opened for its first run and one with no room left flushed first; `None`, after the
     /// batch's flush, for a run by itself
-    /// ([`crate::mesh_fallback::MeshRun`]): runs are not batched, the title's occlusion
-    /// queries are open on the list (they count a draw where it stands), or the pipeline stores
-    /// and `LARP_MESH_BATCH_STORES` is off (`crate::mesh_fallback::batch_stores`). An indirect
-    /// run of a program whose sampled runs stay small (`small`,
-    /// `crate::mesh_fallback::MeshSizes`) takes a small window while there is one, else a large
-    /// one; the others take large ones only.
+    /// ([`crate::mesh_fallback::MeshRun`]): runs are not batched, or the title's occlusion
+    /// queries are open on the list (they count a draw where it stands).
     fn mesh_batch_slot(
         &mut self,
         list: &HostList,
-        p: &HostPipeline,
         b: &crate::mesh_fallback::MeshBuffer,
         footprint: u64,
         indirect: bool,
-        small: Option<&crate::mesh_fallback::MeshSizes>,
     ) -> Option<u64> {
         use crate::mesh_fallback as mf;
         let queries = list.queries().open();
-        let stores = !mf::batch_stores()
-            && p.stages.iter().any(|s| {
-                let t = s.translated();
-                t.stores || t.stores_images || t.stores_by_address
-            });
-        if !mf::batching() || queries || stores {
+        if !mf::batching() || queries {
             self.flush_mesh_batch_for(list, mf::SINGLE);
             mf::count(mf::SINGLE_RUNS, 1);
             if mf::batching() {
-                mf::count(if queries { mf::SINGLE_QUERIES } else { mf::SINGLE_STORES }, 1);
+                mf::count(mf::SINGLE_QUERIES, 1);
             }
             return None;
         }
         let windows = mf::windows().filter(|_| indirect);
         let footprint = if windows.is_some() { 0 } else { footprint.min(b.bytes) };
-        let small = windows.zip(small).is_some_and(|(w, s)| w.small > 0 && s.small(w.small_backed));
         let flush_why = if self.mesh_batch.len() >= MESH_BATCH_MOST {
             Some(mf::FULL)
         } else if let Some(w) = windows {
-            let room = self.mesh_batch_windows < w.count || small && self.mesh_batch_small < w.small;
-            (!room).then_some(mf::FULL_WINDOWS)
+            (self.mesh_batch_windows >= w.count).then_some(mf::FULL_WINDOWS)
         } else if self.mesh_batch_used + footprint > b.bytes {
             Some(mf::FULL_DIRECT)
         } else {
@@ -6238,14 +6221,8 @@ impl State {
             self.mesh_batch_open = true;
             self.mesh_batch_used = 0;
             self.mesh_batch_windows = 0;
-            self.mesh_batch_small = 0;
         }
-        if let Some(w) = windows {
-            if small && self.mesh_batch_small < w.small {
-                self.mesh_batch_small += 1;
-                mf::count(mf::SMALL_RUNS, 1);
-                return Some(w.small_offset(self.mesh_batch_small - 1));
-            }
+        if windows.is_some() {
             self.mesh_batch_windows += 1;
             return Some(mf::Windows::offset(self.mesh_batch_windows - 1));
         }
@@ -6342,7 +6319,7 @@ impl State {
     pub(crate) fn flush_mesh_batch_for(&mut self, list: &HostList, why: u8) {
         use crate::mesh_fallback as mf;
         self.mesh_batch_open = false;
-        let windowed = std::mem::take(&mut self.mesh_batch_windows) + std::mem::take(&mut self.mesh_batch_small);
+        let windowed = std::mem::take(&mut self.mesh_batch_windows);
         if self.mesh_batch.is_empty() {
             self.mesh_batch_used = 0;
             return;
@@ -6517,7 +6494,7 @@ impl State {
                         let bytes = match (run.groups, w) {
                             (Some(n), _) => u64::from(larp_shader::emit::MESH_OUT_HEADER)
                                 + u64::from(n) * u64::from(run.group_bytes),
-                            (None, Some(w)) => w.backed_at(run.offset),
+                            (None, Some(w)) => w.backed,
                             (None, None) => mf::SLOT_BYTES,
                         };
                         mf::bind_indices(l, va(run), bytes);
@@ -6529,8 +6506,8 @@ impl State {
                         (Some(n), _) => l.DrawInstanced(run.max_primitives * 3, n, 0, 0),
                         (None, Some(signature)) => {
                             let (resource, at) = header_at(run.offset);
-                            let count = mf::count_at(mf::skip_empty(), run.indexed, at);
-                            l.ExecuteIndirect(signature, 1, resource, at, count.map(|_| resource), count.unwrap_or(0))
+                            let count = mf::count_at(run.indexed, at);
+                            l.ExecuteIndirect(signature, 1, resource, at, Some(resource), count)
                         }
                         (None, None) => unreachable!("checked by ready"),
                     }
@@ -6584,9 +6561,7 @@ impl State {
                         indexed: r.indexed,
                         offset: r.offset,
                         group_bytes: r.group_bytes,
-                        limit: w.map_or(0, |w| w.backed_at(r.offset)),
-                        sizes: crate::pipeline::host_pipeline(r.pipeline as This)
-                            .and_then(|p| p.mesh_compute.as_ref().map(|mc| mc.sizes.clone())),
+                        limit: w.map_or(0, |w| w.backed),
                     })
                     .collect()
             } else {
@@ -6658,7 +6633,7 @@ impl State {
             return false;
         };
         let footprint = crate::mesh_fallback::footprint(&mc.layout, None);
-        if let Some(offset) = self.mesh_batch_slot(list, p, b, footprint, true, Some(&mc.sizes)) {
+        if let Some(offset) = self.mesh_batch_slot(list, b, footprint, true) {
             // Batched: the run's header written with the batch's, then the record dispatched
             // into the buffer (or its window) at `offset` and the draw (of the header's
             // arguments), all at the flush.
@@ -9793,7 +9768,7 @@ mod tests {
     #[test]
     fn a_constant_view_its_record_cannot_name_whole_is_not_another_view() {
         // A constant view of 16 KiB or more off 256 bytes, or of 4 MiB or more, is an entry of the views' table, as
-        // every staged view is. (The title's largest, bound in every frame, has 32,304 bytes.)
+        // every staged view is. (32,304 bytes: a size the title binds.)
         let none: This = std::ptr::null();
         let mut slots = [[0u32; 8]; 3];
         let [off, large, buffer] = slots.each_mut().map(|slot| slot.as_mut_ptr() as u64);

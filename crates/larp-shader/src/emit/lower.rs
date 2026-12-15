@@ -2854,8 +2854,8 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host has D3D12 barycentrics
-/// (`SV_Barycentrics`, `attributeAtVertex`; NVIDIA Turing, AMD RDNA and newer).
-/// Without them (`D3D12-BARYCENTRICS-FALLBACK`, NVIDIA Pascal and older) a
+/// (`SV_Barycentrics`, `attributeAtVertex`).
+/// Without them (a GTX 10 card, for one) a
 /// pixel shader reads the weights and the other vertices' values from
 /// ordinary inputs a geometry shader of ours writes ([`super::bary_gs`]).
 pub fn set_host_barycentrics(on: bool) {
@@ -2880,7 +2880,7 @@ pub fn host_barycentrics() -> bool {
 static HOST_MESH_COMPUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host runs mesh shaders. Without them
-/// (`D3D12-MESH-COMPUTE-FALLBACK`, NVIDIA Pascal, AMD before RDNA 2) a mesh
+/// (a GTX 10 card, for one) a mesh
 /// program is lowered as compute, its outputs going to
 /// [`super::SLOT_MESH_OUT`] for the pass-through vertex shader
 /// ([`super::mesh_vs`]) to draw.
@@ -3019,10 +3019,10 @@ thread_local! {
 }
 
 /// Whether the host GPU runs inline ray queries (DXR tier 1.1), said once the host is made and
-/// before any program is translated (larpcity/larp PR 1918). Without them (GTX 10 and 16
-/// series: tier 1.0 at most) no program is translated with host queries (`emit::sites`): a
-/// query would not compile there, and the dispatch of one would be dropped, leaving what it
-/// writes as garbage. Every program then keeps its walks, and each node test of a walk misses
+/// before any program is translated (after larpcity/larp PR 1918). Without them (a GTX 1080's
+/// driver gives tier 1.0) no program is translated with host queries (`emit::sites`): a
+/// query would not compile there, and the dispatch of one would be dropped, leaving its
+/// output unwritten. Every program then keeps its walks, and each node test of a walk misses
 /// without reading the node (`intersect.rs`): nothing builds the console's structures for it to
 /// read, so every ray misses, a defined result.
 pub fn set_host_inline_rt(on: bool) {
@@ -3450,8 +3450,8 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
 /// Whether a program of `stage` (`vertex`: a mesh program run as a vertex shader) reads the constants of a table's view
 /// as rows, through a structured view of 16-byte elements: in the stages of a graphics pipeline, on a host without mesh
 /// shaders. NVIDIA's cards of that age fetch four dwords of such a view in two steps and of a raw one in four, and fetch a
-/// pixel program's for every pixel (a GTX 1080, 1920x1080 pixels: 5.9 ps a row of each against 12.8; with arithmetic
-/// between the rows, none against 5.6). In a compute program their driver reads either once for a wave.
+/// pixel program's for every pixel (measured once on a GTX 1080). In a compute program their driver reads either once
+/// for a wave.
 pub(super) fn constants_as_rows(stage: HwStage, vertex: bool) -> bool {
     mesh_as_compute() && stage != HwStage::Cs && (stage != HwStage::Ms || vertex)
 }

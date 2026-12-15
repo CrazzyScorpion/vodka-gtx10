@@ -547,8 +547,8 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
 /// writes, and our table lists (`SLOT_TABLES`), which the view of the scratch chunk bounds. So is, for a
 /// compute program, the table of raw view shifts (`SLOT_SHIFTS`), by the view its heap has of it: a
 /// translated program reads a shift at every buffer read, at an address that is its wave's, and NVIDIA's
-/// driver reads that once for the wave through a view, for each thread through a root descriptor (a GTX
-/// 1080, 522,240 threads of 8 such reads: 66 us against 97). Everything else is a root descriptor: the
+/// driver reads that once for the wave through a view, for each thread through a root descriptor (faster
+/// through the view, measured once on a GTX 1080). Everything else is a root descriptor: the
 /// title's root SRVs, at their bytes in the host copy (`crate::draw`), and ours (the table of strides,
 /// the shifts for the stages of a graphics pipeline, which share the parameter, the directory of title
 /// memory by address and its fault notes, ray tracing's).
@@ -775,7 +775,7 @@ impl Stage {
     }
 }
 
-/// The mesh fallback (a host without mesh shaders, after PR 2581): how a mesh pipeline
+/// The mesh fallback (a host without mesh shaders, after pull request 2581 by qhukz13): how a mesh pipeline
 /// runs there. The mesh program runs as compute (`cs`), writing its groups' outputs to the mesh
 /// buffer bound as its root UAV `t<SLOT_MESH_OUT>`; the pipeline it belongs to then draws them as
 /// a triangle list with the pass-through vertex shader, which reads the buffer as its root SRV
@@ -785,9 +785,6 @@ pub(crate) struct MeshCompute {
     pub(crate) indexed: bool,
     pub(crate) cs: HostPipeline,
     pub(crate) layout: larp_shader::emit::MeshOut,
-    /// What its sampled indirect runs wrote: whether its runs take small windows
-    /// (`crate::mesh_fallback::MeshSizes`).
-    pub(crate) sizes: Arc<crate::mesh_fallback::MeshSizes>,
 }
 
 pub(crate) struct HostPipeline {
@@ -1347,7 +1344,7 @@ impl HostPipeline {
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
         }
-        // The barycentrics fallback (a host without barycentrics, after PR 2581): a pixel
+        // The barycentrics fallback (a host without barycentrics, after pull request 2581): a pixel
         // shader translated for it (`larp_shader::emit::set_host_barycentrics`) reads inputs only
         // the barycentrics geometry stage writes. A rectangle list gets one stage that does both
         // (`larp_shader::emit::rect_bary_gs`), so its indexed and indirect rectangles still draw.
@@ -1583,7 +1580,7 @@ impl HostPipeline {
 }
 
 impl HostPipeline {
-    /// A mesh pipeline on a host without mesh shaders (the mesh fallback, after PR
+    /// A mesh pipeline on a host without mesh shaders (the mesh fallback, after pull request
     /// 2581): the mesh program as a compute pipeline, and a graphics pipeline of the
     /// pass-through vertex shader and the title's pixel shader with the title's state, drawing
     /// triangle lists with no vertex input. The graphics one is returned, as a mesh pipeline
@@ -1626,7 +1623,7 @@ impl HostPipeline {
             graphics.mesh = true;
             graphics.name = format!("{shaders:?}").into();
             graphics.mesh_compute = Some(Box::new(MeshCompute {
-                cs: compute, layout, indexed, sizes: Default::default(),
+                cs: compute, layout, indexed,
             }));
             Some(graphics)
         };
