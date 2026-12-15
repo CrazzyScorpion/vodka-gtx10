@@ -25,16 +25,64 @@ VODKA 是 `larp`（一个 Xbox Series 兼容层）的 Windows x64 fork。**这�
 - **显存：** Series S 配置占用了这张 8 GB 显卡约 6.5–6.7 GB 显存。其中回退方案本身占用约 900 MB。
 - **内存：** 进程占用约 20 GB。较大的页面文件会有帮助（VODKA 的 PC Setup 要求提交限制至少为 36 GB）。
 
-## 快速开始
+## 一步步开始游玩
+
+不需要会编程，也不需要以管理员身份运行任何东西。不会安装任何东西：程序本身、它下载的文件、你的存档和着色器缓存都放在同一个文件夹里。
+
+### 所需条件
+
+- 一张 GTX 10 系列显卡，以及较新的 NVIDIA 驱动。测试的是 8 GB 版本；显存更小的显卡未经测试。
+- 64 位 Windows 10 或 11（仅测试过 Windows 11）。测试时用的是 32 GB 内存，游戏占用了其中约 20 GB。如果只有 16 GB，请让 Windows 的页面文件保持默认设置（*系统管理的大小*），并在 C 盘上保留至少 20 GB 可用空间，否则游戏可能会在内存耗尽时关闭。
+- [Microsoft Visual C++ 2015–2022 x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。大多数电脑已经装有它；如果你的电脑没有，启动脚本会告诉你。
+- 你自己拥有的该游戏 **Xbox Series** 版本，以文件形式存放在这台电脑的某个文件夹中：即包含 `MicrosoftGame.config` 的那个文件夹。该游戏的 PC 版无法与本项目配合使用。
+- 你在下面选择的文件夹所在的磁盘上要有约 6 GB 可用空间（着色器缓存约占 5 GB），并且第一次运行时需要联网。
+
+### 步骤
+
+1. 打开 [Releases](https://github.com/CrazzyScorpion/vodka-gtx10/releases)，在最新版本的 **Assets** 下点击 **`vodka-gtx10-win64.zip`**。不要点 **Source code (zip)**：那个里面没有 `vodka.exe`。
+2. 右键单击这个 zip，选择**属性**，勾选底部的**解除锁定**，然后点击**确定**。这样 Windows 就不会阻止其中的文件。如果没有**解除锁定**，跳过这一步。
+3. 右键单击这个 zip，选择**全部解压缩…**，选一个你自己的文件夹，例如 `C:\Games\vodka-gtx10`，然后点击**提取**。不要放在游戏文件夹里面，不要放在 `C:\Program Files` 中（程序会向它自己的文件夹写入文件），也不要放在由 OneDrive 备份的“桌面”或“文档”文件夹中。
+4. 打开那个文件夹，双击 **`start-gtx10.cmd`**。如果 Windows 显示 **Windows 已保护你的电脑**，点击**更多信息**，再点击**仍要运行**（跳过了第 2 步时就会出现这种情况）。随后会打开一个黑色窗口。第一次运行时，它会：
+   - 从各自的发布方下载 Direct3D 12 运行时、FSR 和 SDL3，并对它们进行校验；
+   - 询问游戏在哪里（`Choose the game: in the window that opens, go to the game's folder and open MicrosoftGame.config.`）。在弹出的窗口中进入游戏文件夹，打开 **`MicrosoftGame.config`**（Windows 可能会把它显示为 *MicrosoftGame*）。脚本会据此找到游戏的 `.exe`，并把它记在 `game-path.txt` 中；
+   - 写入在 GTX 1080 上测试过的设置（见下一节）。
+5. 等待。在测试 PC 的 6 核 CPU 上，**首次启动会花约 20 分钟构建着色器**，核心更少时会更久，期间一直显示启动画面。程序并没有卡死：在任务管理器（**Ctrl+Shift+Esc**）中可以看到 `vodka.exe` 正在忙碌。之后的启动需要约 12 秒到约一分钟。
+6. 开始游玩。**F10** 打开设置，**F9** 显示帧率。游玩时请保持黑色窗口打开：关闭它就会关闭游戏。你可以把它最小化。退出游戏后，按任意键即可关闭它。
+
+### 初始设置
+
+| 设置 | 在哪里修改 | 值 | 原因 |
+|---|---|---|---|
+| 主机配置 | 由脚本固定 | Series S | Series X 在测试中耗尽了这张 8 GB 显卡的显存 |
+| 输出分辨率 | `start-gtx10.cmd` | 1920×1080 | |
+| **Upscaler**（超分辨率）、**Upscaler mode**（超分辨率模式）、**Upscaler sharpening**（超分辨率锐化） | F10 的 **Picture**（画面）页 | FSR、performance（性能）、0.3 | |
+| **Frame generation**（帧生成）、**Frame generator**（帧生成器） | F10 的 **Picture**（画面）页 | 2x、FSR | 让显示的帧数翻倍，代价是每个真实帧约 4 ms。如果觉得操作反应慢，就把它关掉 |
+| **Frame-rate cap**（帧率上限） | F10 的 **Picture**（画面）页 | 60 | |
+| **Texture detail**（纹理细节） | F10 的 **Picture**（画面）页 | 降低 1 档 | 为显存留出空间 |
+| **HDR10** | F10 的 **Picture**（画面）页 | off（关） | |
+| **Global illumination quality**（全局光照质量） | F10 的 **Untested**（未测试）页 | medium（中） | 设为 *low*（低）时出现了闪烁的暗斑 |
+| **Object detail distance**（物体细节距离）、**Grass detail distance**（草地细节距离） | F10 的 **Untested**（未测试）页 | 0.75、0.5 | |
+| **Sun shadow quality**（太阳阴影质量）、**Soft shadows**（软阴影）、**Reflection quality**（反射质量）、**Volumetrics quality**（体积效果质量）、**Subsurface scattering**（次表面散射） | F10 的 **Untested**（未测试）页 | low（低） | |
+| **Ray-traced sun shadows**（光线追踪太阳阴影）和 **local shadows**（局部光源阴影）；**moving shadows**（移动物体阴影）和 **distant lights**（远处光源阴影） | F10 的 **Untested**（未测试）页 | low（低）；off（关） | 在这些显卡上光线总是判为未命中 |
+
+在 F10 中，用 **Left** 和 **Right**（左、右方向键）切换页面。F10 会把你修改的内容保存在 `data\<title id>\settings.ini` 中（`<title id>` 是一个名称为 8 个字符的文件夹）。脚本只会在这个文件不存在时写入它：删除它，下次启动时就会重新写入这些设置。
+
+输出分辨率和另一项启动设置位于 `start-gtx10.cmd` 中。要修改其中一项，请右键单击 `start-gtx10.cmd` 并选择**编辑**（在 Windows 11 上，要先点**显示更多选项**）。删除这项设置所在行开头的 `rem `，然后按 **Ctrl+S** 保存：
+
+- `set LARP_RESOLUTION=2560x1440`：使用另一个输出分辨率。它必须是 3840x2400、3840x2160、2560x1600、2560x1440、1920x1200、1920x1080、1680x1050、1664x936、1280x800 或 1280x720 之一；其他分辨率会被忽略。
+- `set LARP_MESH_WINDOWS=12`：用于显存少于 8 GB 的显卡；它可释放约 400 MB 显存。
+
+你的存档在 `data\` 中，着色器缓存在 `cache\` 中，日志是 `logs\play.log`。把整个文件夹移到别处时，这些内容都会保留。在这个文件夹之外，NVIDIA 驱动会保存它自己的着色器缓存，这和其他任何游戏一样。在装有两张显卡的电脑上，脚本还会把 Windows 中 `vodka.exe` 的图形首选项设为 NVIDIA 显卡（位置在**设置 > 系统 > 屏幕 > 显示卡**，即 Settings > System > Display > Graphics）。如果以管理员身份运行，`vodka.exe` 还会在 NVIDIA 驱动的设置中添加一个配置文件，让它的着色器使用更大的内存区（heap）。测试用的 GTX 1080 没有这个配置文件也运行了好几个小时，所以脚本不会请求管理员权限（见“出问题了？”）。
+
+## 自己构建
+
+适合开发者，以及想在运行前先检查代码的人。
 
 ### 1. 所需条件
 
-- 一张 GTX 10 系列显卡。测试的是 8 GB 版本；显存更小的显卡未经测试。
-- 64 位 Windows 10 或 11（仅测试过 Windows 11），以及 [Microsoft Visual C++ 2015–2022 x64 可再发行组件](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。
+- “一步步开始游玩”中列出的所有条件。
 - [Rust](https://rustup.rs/)，以及安装了 **C++ x64** 工作负载和 **Windows SDK** 的 Visual Studio Build Tools。SDK 自带 `dxc.exe`，用于编译替换着色器。Rust 版本已在 `rust-toolchain.toml` 中固定，rustup 会自动安装。
 - [Git](https://git-scm.com/)。
-
-目前还没有可下载的发布版本：需要你自己构建。只需几分钟。
 
 ### 2. 构建
 
@@ -52,18 +100,22 @@ cargo build --release --locked -p larp
 
 ```powershell
 $play = 'F:\vodka-gtx10'
-New-Item -ItemType Directory -Force $play | Out-Null
-Copy-Item target\release\vodka.exe $play
+New-Item -ItemType Directory -Force "$play\scripts" | Out-Null
+Copy-Item target\release\vodka.exe, start-gtx10.cmd $play
+Copy-Item scripts\get-runtimes.ps1, scripts\start-gtx10.ps1 "$play\scripts"
 Copy-Item -Recurse target\shader-replace $play
-.\scripts\get-runtimes.ps1 -Destination $play -Components D3D12,FSR,SDL3
 ```
 
-`get-runtimes.ps1` 会下载 Direct3D 12 Agility SDK 运行时（必需）、FidelityFX FSR（超分辨率和帧生成）以及 SDL3（用于 DualShock 和 DualSense 手柄），并校验它们的 SHA-256 哈希值。DLSS、Streamline 和 MFG-Unlocker 需要 RTX 显卡，所以不要加上它们。
+然后在该文件夹中双击 `start-gtx10.cmd`，做法与“一步步开始游玩”的第 4 步相同。
 
-### 4. 运行
+### 4. 不用脚本启动
+
+手动完成 `start-gtx10.cmd` 所做的事：
 
 ```powershell
 cd F:\vodka-gtx10
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3
 $env:LARP_FSR_PATH   = Join-Path $PWD.Path 'fsr'
 $env:LARP_RESOLUTION = '1920x1080'
 Start-Process .\vodka.exe -NoNewWindow -Wait `
@@ -72,17 +124,12 @@ Start-Process .\vodka.exe -NoNewWindow -Wait `
 ```
 
 - 把游戏路径换成你自己的。
+- `Set-ExecutionPolicy -Scope Process` 让当前这一个 PowerShell 窗口可以运行该脚本。
+- `get-runtimes.ps1` 会下载 Direct3D 12 Agility SDK 运行时（必需）、FidelityFX FSR（超分辨率和帧生成）以及 SDL3（用于 DualShock 和 DualSense 手柄），并校验它们的 SHA-256 哈希值。DLSS、Streamline 和 MFG-Unlocker 需要 RTX 显卡，所以不要加上它们。
 - 在这些显卡上必须使用 `--console series-s`，因为默认是 Series X，而 Series X 在测试中耗尽了这张 8 GB 显卡的显存。
 - 去掉 `-skipToIIS` 可以保留开场视频。
-- 存档和着色器缓存保存在 `%LOCALAPPDATA%\larp\`。设置 `LARP_DATA_DIR` 和 `LARP_CACHE_DIR` 可以改用其他文件夹。
-
-**首次启动时会编译着色器，大约需要 20 分钟。** 程序并没有卡死。之后的启动只需几秒。
-
-在游戏中，**F10** 打开图形设置，**F9** 显示帧率。测试时使用了以下设置：
-
-- FSR 超分辨率，性能模式；喜欢的话可以再开启 FSR 帧生成 2×。
-- 全局光照设为**中**：设为*低*时，GTX 1080 上出现了闪烁的暗斑。
-- 纹理细节降低一档，大多数光照选项设为低，细节距离 0.75。
+- `play-errors.log` 会记录兼容层的消息、警告和错误；`play.log` 只记录它最开始的几行。
+- 存档和着色器缓存保存在 `%LOCALAPPDATA%\larp\`，设置的初始值是 VODKA 的默认值。设置 `LARP_DATA_DIR` 和 `LARP_CACHE_DIR` 可以改用其他文件夹。
 
 ### 图形界面启动器
 
@@ -95,16 +142,26 @@ VODKA 的启动器（`vodka-launcher.exe`，由 `scripts\build-release.ps1` 构�
 
 | 你看到的现象 | 解决办法 |
 |---|---|
-| 程序立即关闭，或日志显示没有 D3D12 设备 | `D3D12\D3D12Core.dll` 必须放在 `vodka.exe` 旁边。重新运行第 3 步中的 `get-runtimes.ps1`。 |
-| 程序在启动时停住，日志中提到 `shader-replace` | 把 `target\shader-replace`（连同其中的 `no-rt` 文件夹）复制到 `vodka.exe` 旁边。 |
-| 光源阴影缺失 | 缺少 `shader-replace\no-rt\`。重新复制一次。 |
-| 首次启动耗时很长 | 这是正常的，约 20 分钟，仅此一次。更新驱动后也会再出现一次。 |
-| 设置中没有 FSR | 按第 4 步的做法，将 `LARP_FSR_PATH` 设为 `fsr` 文件夹。 |
+| “Windows 已保护你的电脑” | 点击**更多信息**，再点击**仍要运行**。或者在解压之前先解除 zip 的锁定（“一步步开始游玩”的第 2 步）。 |
+| 黑色窗口显示 `The zip is not extracted` | 关闭它，右键单击 zip，选择**全部解压缩…**，然后从解压得到的文件夹中启动 `start-gtx10.cmd`。 |
+| 黑色窗口提示缺少 Visual C++ 运行库 | 从[这个链接](https://aka.ms/vs/17/release/vc_redist.x64.exe)安装它，然后重新运行启动脚本。 |
+| 黑色窗口提示该文件夹无法写入，或其路径中含有 `[` 或 `]` | 把 zip 解压到你自己的文件夹中，例如 `C:\Games\vodka-gtx10`：不要放在 `C:\Program Files` 中，路径里也不要有 `[` 或 `]`。 |
+| 下载失败 | 检查网络连接，然后重新启动 `start-gtx10.cmd`。 |
+| 找不到游戏，或提示没有 `MicrosoftGame.config` | 选择该游戏 Xbox Series 版本的文件夹，也就是包含 `MicrosoftGame.config` 的那个文件夹。PC 版无法使用。以后要重新选择游戏时，删除 `game-path.txt` 即可。 |
+| 黑色窗口显示 `Windows did not let vodka.exe start` | 它被杀毒软件或智能应用控制（Windows 11）拦截了。可以在杀毒软件中设置允许 `vodka.exe`。智能应用控制会拦截未签名的程序，而本程序没有签名，因此只要智能应用控制处于开启状态，这个版本就无法运行。 |
+| 笔记本电脑或装有两张显卡的电脑上，游戏非常慢 | 在**设置 > 系统 > 屏幕 > 显示卡**（Settings > System > Display > Graphics）中，`vodka.exe` 必须设为**高性能**（即 NVIDIA 显卡）。脚本会设置这一项，但请检查一下。 |
+| 程序立即关闭，或 `logs\play.log` 显示没有 D3D12 设备 | `D3D12\D3D12Core.dll` 必须放在 `vodka.exe` 旁边。删除 `D3D12` 文件夹后重新启动：脚本会重新下载它。 |
+| 游戏玩到一半时关闭，且 `logs\play.log` 中出现 `device removed` | 为 `vodka.exe` 添加 NVIDIA 配置文件，只需一次：打开**开始**菜单，输入 `cmd`，右键单击**命令提示符**，选择**以管理员身份运行**，然后输入这个文件夹中 `vodka.exe` 的路径，后接 `nvprofile`，例如 `"C:\Games\vodka-gtx10\vodka.exe" nvprofile`，再按 Enter。它会回应一行，说明该设置已经设好或已写入。原版 VODKA 的启动器会在每次启动前这样做；测试用的 GTX 1080 不需要它。 |
+| 程序在启动时停住，`logs\play.log` 中提到 `shader-replace` | `shader-replace` 文件夹（连同其中的 `no-rt` 文件夹）必须放在 `vodka.exe` 旁边。重新解压 zip。 |
+| 光源阴影缺失 | 缺少 `shader-replace\no-rt\`。重新解压 zip。 |
+| 首次启动耗时很长 | 这是正常的：在 6 核 CPU 上约 20 分钟，仅此一次，核心更少时会更久。更新驱动后也会再出现一次。 |
+| 设置中没有 FSR | `fsr` 文件夹必须放在 `vodka.exe` 旁边。删除它后重新启动：脚本会重新下载它。如果不用脚本，还要按“不用脚本启动”中的做法，将 `LARP_FSR_PATH` 设为该文件夹。 |
+| PowerShell 提示禁止运行脚本 | 只在不使用 `start-gtx10.cmd` 时才会出现：在同一个窗口中运行 `Set-ExecutionPolicy -Scope Process Bypass -Force`，然后再运行该脚本。 |
 | DualShock 或 DualSense 手柄没有反应 | `SDL3.dll` 必须放在 `vodka.exe` 旁边。Xbox 手柄不需要它也能用。 |
-| 三角形出现尖刺或缺失 | 不要把 `LARP_MESH_WINDOW_MIB` 设得低于 32（见下文）。否则，请附上 `play.log` 提交 issue。 |
-| 显存低于 8 GB 的显卡出现卡顿或显存不足 | 未经测试。可以试试 `LARP_MESH_WINDOWS=12`（可释放约 400 MB），并关闭叠加层（overlay）和浏览器。 |
+| 三角形出现尖刺或缺失 | 不要把 `LARP_MESH_WINDOW_MIB` 设得低于 32（见下文）。否则，请附上 `logs\play.log` 提交 issue。 |
+| 显存低于 8 GB 的显卡出现卡顿或显存不足 | 未经测试。使用 `LARP_MESH_WINDOWS=12`（见“初始设置”），它可释放约 400 MB；另外请关闭叠加层（overlay）和浏览器。 |
 
-报告问题时，请说明你使用的显卡、驱动、Windows 版本和主机配置（console profile），并附上 `play.log` 和 `play-errors.log`。
+报告问题时，请说明你使用的显卡、驱动、Windows 版本和主机配置（console profile），并附上 `logs\play.log`；如果出问题后你又启动过游戏，请附上 `logs\play-previous.log`，它保存的是上一次游戏的日志。不用脚本启动时，请附上 `play.log` 和 `play-errors.log`。
 
 ## 工作原理
 
@@ -144,6 +201,8 @@ VODKA 的启动器（`vodka-launcher.exe`，由 `scripts\build-release.ps1` 构�
 ## 构建发布包
 
 `.\scripts\build-release.ps1` 会构建 `vodka.exe`（使用 `-C target-cpu=x86-64-v3`，因此 CPU 需要支持 AVX2）和启动器，然后打包出包含 `no-rt` 着色器的 `dist\vodka-win64.zip`。启动器需要 Node.js、pnpm 和 WebView2。详情请见 [VODKA 的 README](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#build-from-source)。该构建方式和启动器都未在 GTX 10 显卡上测试过。
+
+Releases 上的 zip 是用另一种方式制作的，不包含启动器。其中的 `vodka.exe` 来自“自己构建”第 2 步中的命令，测试所用的构建也是这样得到的。它旁边是 `start-gtx10.cmd`、`scripts\`（`get-runtimes.ps1` 和 `start-gtx10.ps1`）、带有 `no-rt\` 的 `shader-replace\`、各语言的 README、`CHANGELOG.md`、`LICENSE` 和 `licenses\`。
 
 根据 GPL-3.0，如果你发布二进制文件，请同时发布构建它所用的完全一致的源代码。
 
@@ -208,6 +267,7 @@ GPL-3.0-or-later，与 VODKA 和 larp 相同。见 [LICENSE](LICENSE)。第三�
 | 无内联光线追踪 | `crates/larp-gpu/src/rt.rs`、`crates/larp-shader/src/emit/intersect.rs`、`apps/larp/build.rs`、`shader_replace.rs` | `inline_rt`、`intersect.rs` 中的 miss |
 | 显存表 | `crates/larp-gpu/src/cardtables.rs`、`host.rs` | `cardtables::on`、`Host::tables_send` |
 | 视图偏移、常量按行读取 | `crates/larp-gpu/src/pipeline/host.rs`、`descriptor/host.rs`、`draw.rs`、`crates/larp-shader/src/emit/lower.rs` | `by_table`、`constants_as_rows` |
+| 启动脚本和测试过的设置 | `start-gtx10.cmd`、`scripts/start-gtx10.ps1` | 它写入 `settings.ini` 的那些设置（只写一次） |
 | 离线检查 | `apps/larp/src/translate.rs` | `vodka translate --pipelines <path>` 会在你的显卡上构建回退 pipeline |
 | 测试 | `crates/larp-shader/src/emit/fallback_tests.rs`，以及代码旁边的测试 | `cargo test --release -p larp-shader -p larp-gpu -p larp` |
 

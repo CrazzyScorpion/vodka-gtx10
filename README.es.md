@@ -25,16 +25,64 @@ Son cuadros renderizados reales: perfil Series S, salida a 1920×1080, escalado 
 - **Memoria de video:** Series S usó unos 6.5–6.7 GB de los 8 GB de la tarjeta. La ruta alternativa en sí ocupa unos 900 MB de eso.
 - **RAM:** el proceso usó unos 20 GB. Un archivo de paginación grande ayuda (el PC Setup de VODKA pide un límite de confirmación (commit limit) de al menos 36 GB).
 
-## Inicio rápido
+## Jugar, paso a paso
+
+No hace falta saber programar, y no hay nada que ejecutar como administrador. No se instala nada: el programa, lo que descarga, tus partidas guardadas y la caché de shaders se quedan todos en una sola carpeta.
+
+### Lo que necesitas
+
+- Una tarjeta GTX 10 y un driver de NVIDIA reciente. Se probó con 8 GB; las tarjetas con menos memoria no se han probado.
+- Windows 10 u 11, de 64 bits (solo se probó Windows 11). Se probó con 32 GB de RAM, y el juego usó unos 20 GB de ellos. Con 16 GB, deja el archivo de paginación de Windows con su valor predeterminado (*Tamaño administrado por el sistema*) y mantén al menos 20 GB libres en la unidad C:, o el juego puede cerrarse cuando se acabe la memoria.
+- El [runtime de Microsoft Visual C++ 2015–2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe). La mayoría de las PC ya lo tienen; el script de inicio te avisa si la tuya no lo tiene.
+- Tu propia copia de la versión **Xbox Series** del juego, como archivos en una carpeta de esta PC: la carpeta que contiene `MicrosoftGame.config`. La versión de PC del juego no funciona con esto.
+- Unos 6 GB libres en la unidad de la carpeta que elijas más abajo (la caché de shaders ocupa unos 5 GB), y conexión a internet la primera vez.
+
+### Pasos
+
+1. Abre [Releases](https://github.com/CrazzyScorpion/vodka-gtx10/releases) y, en **Assets** de la versión más reciente, haz clic en **`vodka-gtx10-win64.zip`**. No en **Source code (zip)**: ese no trae `vodka.exe`.
+2. Haz clic derecho en el zip, elige **Propiedades**, marca **Desbloquear** en la parte de abajo y haz clic en **Aceptar**. Así Windows no bloquea los archivos que contiene. Si no aparece **Desbloquear**, sáltate este paso.
+3. Haz clic derecho en el zip, elige **Extraer todo…**, escoge una carpeta propia, como `C:\Games\vodka-gtx10`, y haz clic en **Extraer**. No dentro de la carpeta del juego, ni en `C:\Program Files` (el programa escribe en su propia carpeta), ni en las carpetas Escritorio o Documentos si OneDrive hace copia de seguridad de ellas.
+4. Abre esa carpeta y haz doble clic en **`start-gtx10.cmd`**. Si Windows muestra **Windows protegió su PC** (*Windows protected your PC*), haz clic en **Más información** y luego en **Ejecutar de todas formas** (eso pasa si te saltaste el paso 2). Se abre una ventana negra. La primera vez, el script:
+   - descarga el runtime de Direct3D 12, FSR y SDL3 de sus creadores y los verifica;
+   - pide el juego (`Choose the game: in the window that opens, go to the game's folder and open MicrosoftGame.config.`). En la ventana que se abre, ve a la carpeta del juego y abre **`MicrosoftGame.config`** (Windows puede mostrarlo como *MicrosoftGame*). A partir de él, el script encuentra el `.exe` del juego y lo guarda en `game-path.txt` para recordarlo;
+   - escribe la configuración que se probó en una GTX 1080 (ver la siguiente sección).
+5. Espera. **El primer inicio compila shaders durante unos 20 minutos** con la CPU de 6 núcleos de la PC de prueba, y más con menos núcleos, mientras se ve la pantalla de inicio. No está congelado: el Administrador de tareas (**Ctrl+Shift+Esc**) muestra `vodka.exe` ocupado. Los inicios posteriores tardan de unos 12 segundos a cerca de un minuto.
+6. Juega. **F10** abre la configuración y **F9** muestra la tasa de cuadros. Deja la ventana negra abierta mientras juegas: cerrarla cierra el juego. Puedes minimizarla. Cuando salgas del juego, pulsa una tecla para cerrarla.
+
+### La configuración con la que empieza
+
+| Opción | Dónde cambiarla | Valor | Por qué |
+|---|---|---|---|
+| Perfil de consola | lo fija el script | Series S | Series X agotó la memoria de la tarjeta de 8 GB en las pruebas |
+| Resolución de salida | `start-gtx10.cmd` | 1920×1080 | |
+| **Upscaler** (escalador), **Upscaler mode** (modo del escalador), **Upscaler sharpening** (nitidez del escalador) | F10, **Picture** (imagen) | FSR, performance (rendimiento), 0.3 | |
+| **Frame generation** (generación de cuadros), **Frame generator** (generador de cuadros) | F10, **Picture** | 2x, FSR | Duplica los cuadros mostrados y cuesta unos 4 ms por cuadro real. Desactívala si sientes lentos los controles |
+| **Frame-rate cap** (límite de cuadros por segundo) | F10, **Picture** | 60 | |
+| **Texture detail** (detalle de texturas) | F10, **Picture** | 1 nivel más abajo | Deja espacio libre en la memoria de la tarjeta |
+| **HDR10** | F10, **Picture** | off (desactivado) | |
+| **Global illumination quality** (calidad de la iluminación global) | F10, **Untested** (sin probar) | medium (medio) | Con *low* (bajo) aparecían manchas oscuras parpadeantes |
+| **Object detail distance** (distancia de detalle de los objetos), **Grass detail distance** (distancia de detalle de la hierba) | F10, **Untested** | 0.75, 0.5 | |
+| **Sun shadow quality** (calidad de las sombras del sol), **Soft shadows** (sombras suaves), **Reflection quality** (calidad de los reflejos), **Volumetrics quality** (calidad de los efectos volumétricos), **Subsurface scattering** (dispersión subsuperficial) | F10, **Untested** | low (bajo) | |
+| **Ray-traced sun shadows** (sombras del sol con ray tracing) y **local shadows** (sombras locales); **moving shadows** (sombras en movimiento) y **distant lights** (luces lejanas) | F10, **Untested** | low (bajo); off (desactivado) | En estas tarjetas los rayos siempre fallan |
+
+En F10, **Left** y **Right** (izquierda y derecha) cambian entre sus páginas. F10 guarda lo que cambies en `data\<title id>\settings.ini` (`<title id>` es una carpeta con un nombre de 8 caracteres). El script escribe ese archivo solo cuando no existe: bórralo, y el siguiente inicio vuelve a escribir esta configuración.
+
+La resolución de salida y otra opción de inicio están en `start-gtx10.cmd`. Para cambiar una, haz clic derecho en `start-gtx10.cmd` y elige **Editar** (en Windows 11, primero **Mostrar más opciones**). Borra `rem ` al principio de su línea y guarda con **Ctrl+S** (en algunos Windows en español, Ctrl+G):
+
+- `set LARP_RESOLUTION=2560x1440`: otra resolución de salida. Debe ser una de 3840x2400, 3840x2160, 2560x1600, 2560x1440, 1920x1200, 1920x1080, 1680x1050, 1664x936, 1280x800 o 1280x720; las demás se ignoran.
+- `set LARP_MESH_WINDOWS=12`: para una tarjeta de menos de 8 GB; libera unos 400 MB de la memoria de la tarjeta.
+
+Tus partidas guardadas están en `data\`, la caché de shaders en `cache\` y el log en `logs\play.log`. Si mueves la carpeta entera, se conservan. Fuera de la carpeta, el driver de NVIDIA guarda su propia caché de shaders, como con cualquier juego. En una PC con dos tarjetas gráficas, el script también configura la preferencia de gráficos de Windows para que `vodka.exe` use la tarjeta NVIDIA (**Configuración > Sistema > Pantalla > Gráficos**). Si se ejecuta como administrador, `vodka.exe` además agrega a la configuración del driver de NVIDIA un perfil que da a sus shaders un área de memoria (heap) más grande. La GTX 1080 de prueba funcionó durante horas sin él, así que el script no pide permisos de administrador (consulta "¿Algo sale mal?").
+
+## Compílalo tú mismo
+
+Para desarrolladores, y para quien quiera revisar el código antes de ejecutarlo.
 
 ### 1. Lo que necesitas
 
-- Una tarjeta GTX 10. Se probó con 8 GB; las tarjetas con menos memoria no se han probado.
-- Windows 10 u 11, de 64 bits (solo se probó Windows 11), y el [redistribuible de Microsoft Visual C++ 2015–2022 x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+- Lo que se enumera en "Jugar, paso a paso".
 - [Rust](https://rustup.rs/) y Visual Studio Build Tools con la carga de trabajo **C++ x64** y el **Windows SDK**. El SDK trae `dxc.exe`, que compila los shaders de reemplazo. La versión de Rust está fijada en `rust-toolchain.toml`, y rustup la instala por sí solo.
 - [Git](https://git-scm.com/).
-
-Todavía no hay una versión publicada para descargar: lo compilas tú mismo. Toma unos minutos.
 
 ### 2. Compilar
 
@@ -52,18 +100,22 @@ Elige una carpeta con permisos de escritura **fuera** de la carpeta del juego y 
 
 ```powershell
 $play = 'F:\vodka-gtx10'
-New-Item -ItemType Directory -Force $play | Out-Null
-Copy-Item target\release\vodka.exe $play
+New-Item -ItemType Directory -Force "$play\scripts" | Out-Null
+Copy-Item target\release\vodka.exe, start-gtx10.cmd $play
+Copy-Item scripts\get-runtimes.ps1, scripts\start-gtx10.ps1 "$play\scripts"
 Copy-Item -Recurse target\shader-replace $play
-.\scripts\get-runtimes.ps1 -Destination $play -Components D3D12,FSR,SDL3
 ```
 
-`get-runtimes.ps1` descarga el runtime del Direct3D 12 Agility SDK (obligatorio), FidelityFX FSR (escalado y generación de cuadros) y SDL3 (controles DualShock y DualSense), y verifica sus hashes SHA-256. DLSS, Streamline y MFG-Unlocker necesitan una tarjeta RTX, así que no los incluyas.
+Luego haz doble clic en `start-gtx10.cmd` en esa carpeta, como en el paso 4 de "Jugar, paso a paso".
 
-### 4. Ejecutar
+### 4. Iniciarlo sin el script
+
+Lo que hace `start-gtx10.cmd`, pero a mano:
 
 ```powershell
 cd F:\vodka-gtx10
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3
 $env:LARP_FSR_PATH   = Join-Path $PWD.Path 'fsr'
 $env:LARP_RESOLUTION = '1920x1080'
 Start-Process .\vodka.exe -NoNewWindow -Wait `
@@ -72,17 +124,12 @@ Start-Process .\vodka.exe -NoNewWindow -Wait `
 ```
 
 - Reemplaza la ruta del juego por la tuya.
+- `Set-ExecutionPolicy -Scope Process` permite que esta ventana de PowerShell, y solo esta, ejecute el script.
+- `get-runtimes.ps1` descarga el runtime del Direct3D 12 Agility SDK (obligatorio), FidelityFX FSR (escalado y generación de cuadros) y SDL3 (controles DualShock y DualSense), y verifica sus hashes SHA-256. DLSS, Streamline y MFG-Unlocker necesitan una tarjeta RTX, así que no los incluyas.
 - `--console series-s` es obligatorio en estas tarjetas, porque el valor predeterminado es Series X, que agotó la memoria de la tarjeta de 8 GB en las pruebas.
 - Omite `-skipToIIS` para conservar el video de introducción.
-- Las partidas guardadas y la caché de shaders van a `%LOCALAPPDATA%\larp\`. Define `LARP_DATA_DIR` y `LARP_CACHE_DIR` para usar otras carpetas.
-
-**El primer inicio compila shaders durante unos 20 minutos.** No está congelado. Los inicios posteriores tardan segundos.
-
-En el juego, **F10** abre la configuración de gráficos y **F9** muestra la tasa de cuadros. En las pruebas se usó esta configuración:
-
-- Escalador FSR en modo rendimiento, con generación de cuadros FSR 2× si te gusta.
-- Iluminación global en **media**: con *baja*, aparecían manchas oscuras parpadeantes en la GTX 1080.
-- Detalle de texturas un nivel más abajo, la mayoría de las opciones de iluminación en bajo, distancia de detalle 0.75.
+- `play-errors.log` recibe los mensajes, advertencias y errores de la capa; `play.log`, solo sus primeras líneas.
+- Las partidas guardadas y la caché de shaders van a `%LOCALAPPDATA%\larp\`, y la configuración empieza con los valores predeterminados de VODKA. Define `LARP_DATA_DIR` y `LARP_CACHE_DIR` para usar otras carpetas.
 
 ### El launcher gráfico
 
@@ -95,16 +142,26 @@ El launcher de VODKA (`vodka-launcher.exe`, compilado por `scripts\build-release
 
 | Lo que ves | Qué hacer |
 |---|---|
-| Se cierra de inmediato, o el log dice que no hay dispositivo D3D12 | `D3D12\D3D12Core.dll` debe estar junto a `vodka.exe`. Vuelve a ejecutar `get-runtimes.ps1` del paso 3. |
-| Se detiene al inicio y el log menciona `shader-replace` | Copia `target\shader-replace` (con su carpeta `no-rt`) junto a `vodka.exe`. |
-| Faltan las sombras de las luces | Falta `shader-replace\no-rt\`. Cópiala de nuevo. |
-| El primer inicio tarda muchísimo | Es normal, unos 20 minutos una vez. También vuelve a pasar después de actualizar el driver. |
-| No aparece FSR en la configuración | Define `LARP_FSR_PATH` con la carpeta `fsr`, como en el paso 4. |
+| "Windows protegió su PC" (*Windows protected your PC*) | Haz clic en **Más información** y luego en **Ejecutar de todas formas**. O desbloquea el zip antes de extraerlo (paso 2 de "Jugar, paso a paso"). |
+| La ventana negra dice `The zip is not extracted` | Ciérrala, haz clic derecho en el zip, elige **Extraer todo…** e inicia `start-gtx10.cmd` desde la carpeta que se crea. |
+| La ventana negra dice que falta el runtime de Visual C++ | Instálalo desde [este enlace](https://aka.ms/vs/17/release/vc_redist.x64.exe) y vuelve a iniciar. |
+| La ventana negra dice que no se puede escribir en la carpeta, o que su ruta tiene `[` o `]` | Extrae el zip en una carpeta propia, como `C:\Games\vodka-gtx10`: no en `C:\Program Files`, y sin `[` ni `]` en su ruta. |
+| La descarga falla | Revisa la conexión a internet y vuelve a iniciar `start-gtx10.cmd`. |
+| No encuentra el juego, o dice que no hay `MicrosoftGame.config` | Elige la carpeta de la versión Xbox Series del juego, la que contiene `MicrosoftGame.config`. La versión de PC no funciona. Para volver a elegir el juego más adelante, borra `game-path.txt`. |
+| La ventana negra dice `Windows did not let vodka.exe start` | Lo bloqueó un antivirus o el Control inteligente de aplicaciones (Smart App Control, Windows 11). A un antivirus se le puede indicar que permita `vodka.exe`. El Control inteligente de aplicaciones bloquea los programas que no están firmados, y este no lo está; mientras esté activado, esta compilación no puede ejecutarse. |
+| Una laptop, o dos tarjetas gráficas, y el juego va muy lento | En **Configuración > Sistema > Pantalla > Gráficos**, `vodka.exe` debe estar en **Alto rendimiento** (la tarjeta NVIDIA). El script lo configura, pero compruébalo. |
+| Se cierra de inmediato, o `logs\play.log` dice que no hay dispositivo D3D12 | `D3D12\D3D12Core.dll` debe estar junto a `vodka.exe`. Borra la carpeta `D3D12` y vuelve a iniciar: el script la descarga de nuevo. |
+| El juego se cierra mientras juegas, y `logs\play.log` dice `device removed` | Dale a `vodka.exe` el perfil de NVIDIA, una sola vez: abre **Inicio**, escribe `cmd`, haz clic derecho en **Símbolo del sistema**, elige **Ejecutar como administrador**, escribe la ruta del `vodka.exe` de la carpeta seguida de `nvprofile`, por ejemplo `"C:\Games\vodka-gtx10\vodka.exe" nvprofile`, y pulsa Enter. Responde con una línea que dice que el ajuste ya está puesto o que se escribió. El launcher del VODKA original hace esto antes de cada inicio; la GTX 1080 de prueba no lo necesitó. |
+| Se detiene al inicio y `logs\play.log` menciona `shader-replace` | La carpeta `shader-replace`, con su carpeta `no-rt`, debe estar junto a `vodka.exe`. Vuelve a extraer el zip. |
+| Faltan las sombras de las luces | Falta `shader-replace\no-rt\`. Vuelve a extraer el zip. |
+| El primer inicio tarda muchísimo | Es normal: unos 20 minutos una vez con una CPU de 6 núcleos, y más con menos núcleos. También vuelve a pasar después de actualizar el driver. |
+| No aparece FSR en la configuración | La carpeta `fsr` debe estar junto a `vodka.exe`. Bórrala y vuelve a iniciar: el script la descarga de nuevo. Sin el script, define además `LARP_FSR_PATH` con esa carpeta, como en "Iniciarlo sin el script". |
+| PowerShell dice que la ejecución de scripts está deshabilitada | Solo sin `start-gtx10.cmd`: ejecuta `Set-ExecutionPolicy -Scope Process Bypass -Force` en la misma ventana y luego el script otra vez. |
 | Un control DualShock o DualSense no hace nada | `SDL3.dll` debe estar junto a `vodka.exe`. Los controles de Xbox funcionan sin él. |
-| Triángulos puntiagudos o que faltan | No pongas `LARP_MESH_WINDOW_MIB` por debajo de 32 (ver más abajo). Si no es eso, abre un issue con `play.log`. |
-| Tirones o falta de memoria de video en una tarjeta de menos de 8 GB | Sin probar. Prueba `LARP_MESH_WINDOWS=12`, que libera unos 400 MB, y cierra overlays y navegadores. |
+| Triángulos puntiagudos o que faltan | No pongas `LARP_MESH_WINDOW_MIB` por debajo de 32 (ver más abajo). Si no es eso, abre un issue con `logs\play.log`. |
+| Tirones o falta de memoria de video en una tarjeta de menos de 8 GB | Sin probar. Usa `LARP_MESH_WINDOWS=12` (ver "La configuración con la que empieza"), que libera unos 400 MB, y cierra overlays y navegadores. |
 
-Cuando reportes un problema, indica qué tarjeta, driver, versión de Windows y perfil de consola usaste, y adjunta `play.log` y `play-errors.log`.
+Cuando reportes un problema, indica qué tarjeta, driver, versión de Windows y perfil de consola usaste, y adjunta `logs\play.log`, o `logs\play-previous.log` si volviste a iniciar el juego después del problema: guarda el log de la partida anterior. Sin el script, adjunta `play.log` y `play-errors.log`.
 
 ## Cómo funciona
 
@@ -144,6 +201,8 @@ No necesitas ninguno de estos para jugar. Cada uno se lee cuando se inicia el ju
 ## Compilar un paquete de lanzamiento
 
 `.\scripts\build-release.ps1` compila `vodka.exe` (con `-C target-cpu=x86-64-v3`, así que la CPU necesita AVX2) y el launcher, y luego empaqueta `dist\vodka-win64.zip` con los shaders `no-rt`. Necesita Node.js, pnpm y WebView2 para el launcher. Consulta el [README de VODKA](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#build-from-source) para ver los detalles. Esa compilación y el launcher no se probaron en una tarjeta GTX 10.
+
+El zip de Releases se hace de otra forma, sin el launcher. Su `vodka.exe` sale del comando de "Compílalo tú mismo", paso 2, igual que la compilación probada. Junto a él están `start-gtx10.cmd`, `scripts\` (`get-runtimes.ps1` y `start-gtx10.ps1`), `shader-replace\` con `no-rt\`, los README, `CHANGELOG.md`, `LICENSE` y `licenses\`.
 
 Según la GPL-3.0, si publicas un binario, publica junto con él el código fuente exacto con el que se compiló.
 
@@ -208,6 +267,7 @@ Este fork se basa en VODKA **v0.5.5**, y upstream ha avanzado desde entonces. La
 | Sin ray tracing inline | `crates/larp-gpu/src/rt.rs`, `crates/larp-shader/src/emit/intersect.rs`, `apps/larp/build.rs`, `shader_replace.rs` | `inline_rt`, el fallo (miss) en `intersect.rs` |
 | Tablas en la tarjeta | `crates/larp-gpu/src/cardtables.rs`, `host.rs` | `cardtables::on`, `Host::tables_send` |
 | Desplazamientos de vista, constantes como filas | `crates/larp-gpu/src/pipeline/host.rs`, `descriptor/host.rs`, `draw.rs`, `crates/larp-shader/src/emit/lower.rs` | `by_table`, `constants_as_rows` |
+| Script de inicio y configuración probada | `start-gtx10.cmd`, `scripts/start-gtx10.ps1` | la configuración que escribe una sola vez en `settings.ini` |
 | Comprobación offline | `apps/larp/src/translate.rs` | `vodka translate --pipelines <path>` construye los pipelines de las rutas alternativas en tu tarjeta |
 | Pruebas | `crates/larp-shader/src/emit/fallback_tests.rs`, más las pruebas junto al código | `cargo test --release -p larp-shader -p larp-gpu -p larp` |
 

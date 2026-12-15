@@ -8,6 +8,7 @@ This fork runs on NVIDIA GeForce GTX 10 cards, which lack mesh shaders, shader b
 - **Barycentrics through a geometry stage** where the card has none.
 - **Ray tracing below DXR 1.1**: no program is translated with ray queries and every ray misses; the light-shadow replacements are also built without ray queries (`shader-replace\no-rt\`, packaged by `scripts\build-release.ps1`).
 - **Speed on these cards**: shader-read tables in the card's memory where the CPU cannot map it, mesh headers written by one dispatch, mesh outputs in columns, view shifts through a heap view in compute programs, constants read as 16-byte rows.
+- **`start-gtx10.cmd`**: starts the game with a double-click. The first time, it downloads the runtimes, asks for the game's folder (its `MicrosoftGame.config` names the `.exe`) and writes the settings tested on a GTX 1080. Saves, cache and log stay in its folder.
 - New switches: `LARP_MESH_VS_MODE`, `LARP_MESH_WINDOWS`, `LARP_MESH_WINDOW_MIB`, `LARP_MESH_BATCH`, `LARP_CARD_TABLES`, `LARP_MESH_COMPUTE`, `LARP_BARY_FALLBACK`, `LARP_BARY_WHY`; `LARP_RT` also takes `0`, `false` or `no`.
 - The first start after moving from 0.5.5 translates every shader again, once (about 20 minutes on the GTX 1080).
 
