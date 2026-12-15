@@ -1,5 +1,16 @@
 # Changelog
 
+## GTX 10 (Pascal) port, on 0.5.5 — 2026-12-15
+
+This fork runs on NVIDIA GeForce GTX 10 cards, which lack mesh shaders, shader barycentrics and DXR 1.1. Tested only on a GTX 1080 8 GB (driver 582.78), Series S profile. See the README.
+
+- **Mesh shaders run as compute** where the card has none: mesh programs are translated as compute and drawn through a pass-through vertex shader, recorded in batches, with indirect runs in windows of a reserved buffer. Lane-independent programs take the **hybrid path** (an index pass plus the program as a vertex shader), on by default; `LARP_MESH_VS_MODE=0` turns it off.
+- **Barycentrics through a geometry stage** where the card has none.
+- **Ray tracing below DXR 1.1**: no program is translated with ray queries and every ray misses; the light-shadow replacements are also built without ray queries (`shader-replace\no-rt\`, packaged by `scripts\build-release.ps1`).
+- **Speed on these cards**: shader-read tables in the card's memory where the CPU cannot map it, mesh headers written by one dispatch, mesh outputs in columns, view shifts through a heap view in compute programs, constants read as 16-byte rows.
+- New switches: `LARP_MESH_VS_MODE`, `LARP_MESH_WINDOWS`, `LARP_MESH_WINDOW_MIB`, `LARP_MESH_BATCH`, `LARP_CARD_TABLES`, `LARP_MESH_COMPUTE`, `LARP_BARY_FALLBACK`, `LARP_BARY_WHY`; `LARP_RT` also takes `0`, `false` or `no`.
+- The first start after moving from 0.5.5 translates every shader again, once (about 20 minutes on the GTX 1080).
+
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
 
 > **First launch after upgrading (~5–7 min one-time, >92% cache preserved):** Fixing the `narrow_guarded_selects` shader compiler bug triggers a one-time CPU DXIL re-translation and recompiles only the ~5% of pipelines (`~5,520` of `107,356`) whose DXIL actually changed — **over 92% of your existing D3D12 pipeline blobs remain cached on disk**. Every launch after that uses the new **Warm Pipeline Manifest** (`warm-manifest-v1.bin`) and completes startup in **~10 seconds**.
