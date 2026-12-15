@@ -474,7 +474,7 @@ pub(crate) struct Shader {
     /// Every operation on floats stays as the program has it ([`Shader::finish`]): a mesh
     /// program lowered as compute, whose position no output names.
     pub exact: bool,
-    /// Separate vertex and index passes of the optional hybrid mesh path.
+    /// Separate vertex and index passes of the hybrid mesh path ([`super::hybrid_mesh`]).
     pub mesh_vs: bool,
     pub mesh_index_only: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.

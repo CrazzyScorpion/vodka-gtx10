@@ -787,7 +787,7 @@ impl UniformJoins {
     }
 }
 
-/// Optional translations for the indexed fallback. Leave the regular mesh
+/// The hybrid mesh path's translations ([`super::hybrid_mesh`]). Leave the regular mesh
 /// translation intact, including when a worker retries a failed hybrid PSO.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MeshPass { Full, Vertex, Indices }

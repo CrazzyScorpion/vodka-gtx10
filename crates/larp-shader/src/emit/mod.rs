@@ -428,8 +428,10 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Experimental indexed fallback for lane-independent mesh programs. These
-/// variants must not replace the regular translation in the shader cache.
+/// The hybrid mesh path for lane-independent mesh programs on a host without mesh shaders: an index
+/// pass and a vertex pass (on unless `LARP_MESH_VS_MODE=0`, `larp_gpu`'s `pipeline.rs`). These
+/// variants must not replace the regular translation in the shader cache: a pipeline that refuses
+/// them falls back to it.
 pub fn hybrid_mesh(container: &[u8]) -> Result<(HostShader, HostShader), ShaderError> {
     use lower::MeshPass;
     let mut vs = lower::with_mesh_pass(MeshPass::Vertex, || translate(container))?;

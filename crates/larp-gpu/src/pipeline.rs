@@ -69,14 +69,30 @@ pub(crate) struct Shader {
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
     unreplaced: OnceLock<Option<Translated>>,
-    /// Optional index generator and vertex program. The original translation
-    /// remains available if either PSO fails or a pixel shader needs corners.
+    /// The hybrid mesh path's index generator and vertex program ([`hybrid_wanted`]). The
+    /// original translation remains available if either PSO fails or a pixel shader needs corners.
     hybrid: OnceLock<Option<Box<MeshPair>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
 
 type MeshPair = (Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut);
+
+/// Whether the hybrid mesh path runs, by `LARP_MESH_VS_MODE` (its value; `None` when unset): on
+/// unless `0`, `off`, `false` or `no` (any case). It only matters on a host whose mesh programs run
+/// as compute ([`Shader::indexed_mesh`]); the path it was tested in on a GTX 1080.
+fn hybrid_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[test]
+fn the_hybrid_mesh_path_is_on_unless_turned_off() {
+    assert!(hybrid_wanted(None));
+    assert!(hybrid_wanted(Some("1")));
+    for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+        assert!(!hybrid_wanted(Some(off)), "{off:?}");
+    }
+}
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -399,7 +415,7 @@ impl Shader {
 
     fn indexed_mesh(&self, ps: Option<&Shader>) -> Option<MeshPair> {
         static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("LARP_MESH_VS_MODE").is_ok_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| hybrid_wanted(std::env::var("LARP_MESH_VS_MODE").ok().as_deref())) {
             return None;
         }
         if let Some(pixel) = ps {
