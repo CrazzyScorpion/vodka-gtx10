@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod game;
 mod gpu;
 mod gtx;
 mod hardware;
@@ -80,6 +81,12 @@ async fn pc_check(install_dir: Option<PathBuf>) -> Reply<pccheck::PcCheck> {
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// The wizard's game step: the folder's executable and title ID, or why it is refused.
+#[tauri::command]
+fn inspect_game(dir: PathBuf) -> Reply<game::GameInfo> {
+    reply(game::inspect(&dir))
 }
 
 #[tauri::command]
@@ -380,6 +387,7 @@ fn main() {
             bootstrap,
             hardware_info,
             pc_check,
+            inspect_game,
             check_path,
             save_config,
             load_settings,
