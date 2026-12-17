@@ -1,5 +1,13 @@
 # Changelog
 
+## GTX 10 launcher, 0.5.5-gtx10.3 — 2026-12-17
+
+- **Play works after a fresh install**: 0.5.5-gtx10.2 pointed the key bindings at `bindings.ini` in the install folder but never created that file, so Play stopped with "Select an existing .ini file". Play now creates it with the default keys. Players on 0.5.5-gtx10.2: open the launcher and accept the update, or download `VODKA-GTX10.exe` again and open it.
+- **Shaders**: the "build them again" notice now appears only when the engine changes, not after a new NVIDIA driver. Skipping the build still records the engine, so a later engine update is noticed.
+- **Reinstalling** over an earlier install keeps the player's settings. When the shortcuts or the install folder could not be saved, the installed launcher says where to open `VODKA-GTX10.exe` from.
+- **Setup check**: a PC that only has the Microsoft Basic Display Adapter is told to install the NVIDIA driver. Sizes use the language's decimal mark (7,9 GB in Portuguese).
+- **Report a problem** also includes the engine's `crashes.log`.
+
 ## GTX 10 launcher, 0.5.5-gtx10.2 — 2026-12-17
 
 - **`VODKA-GTX10.exe`, a launcher with a setup wizard**: download only this file from the Releases page and open it. Seven steps take a GTX 10 player from nothing to the game: check the PC, choose the game folder, install the engine, download the components, apply the settings, build the shaders, play. Afterwards it is the everyday launcher, with Play, settings, logs, updates, Repair and a report for support.
