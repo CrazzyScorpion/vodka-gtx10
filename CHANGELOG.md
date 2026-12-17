@@ -1,5 +1,11 @@
 # Changelog
 
+## GTX 10 launcher, 0.5.5-gtx10.2 — 2026-12-17
+
+- **`VODKA-GTX10.exe`, a launcher with a setup wizard**: download only this file from the Releases page and open it. Seven steps take a GTX 10 player from nothing to the game: check the PC, choose the game folder, install the engine, download the components, apply the settings, build the shaders, play. Afterwards it is the everyday launcher, with Play, settings, logs, updates, Repair and a report for support.
+- **The engine is downloaded and checked**: the launcher takes `vodka-gtx10-win64.zip` from this repository's latest release and installs it only when its SHA-256 matches `SHA256SUMS.txt`. The components (Direct3D 12 Agility SDK, SDL3, FSR, XeSS) come from their makers, each checked against a pinned SHA-256. The engine is the one of 0.5.5-gtx10.1, unchanged.
+- **No DLSS on GTX**: DLSS upscaling and frame generation need the tensor cores of RTX cards, so the launcher neither downloads nor offers them. XeSS (quality) upscales by default, with 2x frame generation. NVIDIA Reflex still works through the driver.
+
 ## GTX 10 (Pascal) port, on 0.5.5 — 2026-12-15
 
 This fork runs on NVIDIA GeForce GTX 10 cards, which lack mesh shaders, shader barycentrics and DXR 1.1. Tested only on a GTX 1080 8 GB (driver 582.78), Series S profile. See the README.

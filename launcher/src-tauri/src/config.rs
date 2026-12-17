@@ -393,7 +393,8 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.eq_ignore_ascii_case("vodka-launcher.exe")
+            n.eq_ignore_ascii_case(crate::gtx::LAUNCHER_EXE)
+                || n.eq_ignore_ascii_case("vodka-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
         });
     if by_name {
@@ -484,6 +485,13 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_launcher_exe_recognizes_gtx_launcher() {
+        assert!(is_launcher_exe(Path::new(r"C:\x\VODKA-GTX10.exe")));
+        assert!(is_launcher_exe(Path::new(r"C:\x\vodka-gtx10.EXE")));
+        assert!(!is_launcher_exe(Path::new(r"C:\x\vodka.exe")));
+    }
 
     #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {

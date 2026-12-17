@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod gtx;
 mod hardware;
 mod pcsetup;
 mod process;
@@ -385,5 +386,5 @@ fn main() {
             import_saves,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("VODKA GTX 10 launcher failed to start");
 }
