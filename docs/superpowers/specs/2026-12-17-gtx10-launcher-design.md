@@ -101,7 +101,7 @@ Daí em diante, a pasta base do launcher é essa. Saves (`data\`), cache e logs 
 | 3. Motor | Escolhe a pasta de instalação e baixa `vodka-gtx10-win64.zip` do release mais recente, com SHA-256 do `SHA256SUMS.txt`. Barra de download. Se já houver motor verificado, pula. | Motor instalado |
 | 4. Componentes | D3D12 Agility 1.620.2, SDL3, FSR e XeSS, com tamanho e licença de cada um. Os quatro são obrigatórios: o XeSS é o upscaler padrão. | Os quatro instalados |
 | 5. Ajustes | Escreve uma única vez o `settings.ini` do `start-gtx10.ps1` (texturas um nível abaixo, sombras e reflexos baixos, 60 FPS), mas com **XeSS em qualidade como upscaler e geração de quadros 2× por padrão**, a pedido do usuário em 17/12/2026. O gerador fica no FSR, o único medido nesta placa. Se o FSR não gerar quadros sobre o XeSS, passa para o XeSS FG; a Tarefa 1 do plano verifica. Nunca sobrescreve um arquivo que já existe. Mostra os ajustes principais para mudar ali mesmo: resolução, upscaler (FSR ou XeSS), modo e geração de quadros. | Sempre |
-| 6. Shaders | Roda `vodka.exe prepare-shaders <jogo> --pipelines` com os mesmos ambiente, pastas e console do Jogar. Mostra:<br>• progresso;<br>• tempo estimado;<br>• aviso de que o PC fica ocupado.<br>Tem botão Cancelar. Grava a versão do driver e do motor usados. | Compilação concluída, ou "Pular" com o aviso de que a primeira abertura vai demorar |
+| 6. Shaders | Roda `vodka.exe prepare-shaders <jogo>`, sem `--pipelines` (ver "Medido na GTX 1080" abaixo), com as mesmas pastas do Jogar. Mostra:<br>• progresso;<br>• tempo estimado;<br>• aviso de que o PC fica ocupado.<br>Tem botão Cancelar. Grava a versão do driver e do motor usados. | Compilação concluída, ou "Pular" com o aviso de que a primeira abertura vai demorar |
 | 7. Jogar | Resumo do que foi instalado e botão **Jogar**, que abre como Series S, na resolução escolhida, com `-skipToIIS`. | — |
 
 ### Tela normal, depois do assistente
@@ -135,7 +135,17 @@ Ficam registradas para o usuário conferir:
 
 ## Para quem for construir
 
-- Conferir que `prepare-shaders` no motor do fork gera exatamente o cache que o `run` lê numa GTX 10. Teste: compilar pelo launcher, abrir o jogo e ver no `play.log` que nenhum programa é traduzido de novo. Se não bater, este é o primeiro problema a resolver.
-- Medir o tamanho do cache depois da compilação, para o requisito de disco do passo 1.
+### Medido na GTX 1080 em 17/12/2026 (Tarefa 1 do plano)
+
+Motor do `v0.5.5-gtx10.1`, CPU de 12 threads, 31 GB de RAM.
+
+- `prepare-shaders <jogo>`, só tradução: **5 min 18 s**. Traduziu 25.753 de 29.079 shaders; os 3.326 restantes foram pulados. O cache ficou com 798 MB em `shaders\`.
+- `prepare-shaders <jogo> --pipelines`: 3.136 de 29.079 em 14 minutos, a 150–290 por minuto. A projeção é de 2 a 3 horas, por isso o passo 6 não usa `--pipelines`.
+- O jogo aberto com o cache só de tradução reaproveitou tudo: nenhuma tradução em massa no log. Em 31 s ele criou 60.619 pipelines e chegou à tela inicial com entrada liberada. O cache ganhou 646 MB em `pipelines\` e 117 MB em `images\`. Ressalva: o cache de shaders do driver da NVIDIA, fora da pasta, já estava quente por jogos anteriores nesta máquina. Num PC novo, a primeira tela inicial ainda compila esses pipelines no driver, e esse tempo não foi medido.
+- `data\` ficou com 2 MB.
+- O log mostra o XeSS como upscaler (1280x720 para 1920x1080, escala 1,5×) e "FSR frame generation: on … (2x)". Por isso o gerador continua FSR. A geração de quadros só roda com o mundo na tela, e o teste parou na tela inicial: ver quadros gerados fica para o teste de ponta a ponta (Tarefa 14).
+
+### Ainda em aberto
+
 - Decidir quais ajustes do jogo e verificações do PC Setup ficam visíveis em GTX. Critério: esconder o que não roda nesta placa (DLSS e RT) e manter o resto.
 - O README em cinco idiomas ganha uma seção curta: "Baixe `VODKA-GTX10.exe` e abra". O caminho pelo `start-gtx10.cmd` continua documentado.
