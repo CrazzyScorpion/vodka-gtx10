@@ -25,7 +25,13 @@ Son cuadros renderizados reales: perfil Series S, salida a 1920×1080, escalado 
 - **Memoria de video:** Series S usó unos 6.5–6.7 GB de los 8 GB de la tarjeta. La ruta alternativa en sí ocupa unos 900 MB de eso.
 - **RAM:** el proceso usó unos 20 GB. Un archivo de paginación grande ayuda (el PC Setup de VODKA pide un límite de confirmación (commit limit) de al menos 36 GB).
 
+## La forma fácil: el launcher VODKA GTX 10
+
+Descarga **`VODKA-GTX10.exe`** desde [Releases](https://github.com/CrazzyScorpion/vodka-gtx10/releases) y ábrelo: el asistente descarga el resto. Si Windows muestra **Windows protegió su PC** (*Windows protected your PC*), haz clic en **Más información** y luego en **Ejecutar de todas formas**: el programa no está firmado. En siete pasos revisa el PC, te pide la carpeta de la versión de Xbox Series del juego, instala el motor (comprobado por SHA-256) en `%LOCALAPPDATA%\VODKA-GTX10`, descarga los componentes (Agility SDK, SDL3, FSR y XeSS), escribe la configuración probada en una GTX 1080 (XeSS en modo calidad, generación de fotogramas 2× de FSR) y compila los shaders: unos 5 minutos en una CPU de 12 hilos. Si omites ese paso, el primer inicio espera unos 20 minutos en la pantalla de inicio. `start-gtx10.cmd` sigue funcionando, como se explica abajo.
+
 ## Jugar, paso a paso
+
+Esta es la forma sin el launcher: el zip y un script.
 
 No hace falta saber programar, y no hay nada que ejecutar como administrador. No se instala nada: el programa, lo que descarga, tus partidas guardadas y la caché de shaders se quedan todos en una sola carpeta.
 
@@ -131,12 +137,9 @@ Start-Process .\vodka.exe -NoNewWindow -Wait `
 - `play-errors.log` recibe los mensajes, advertencias y errores de la capa; `play.log`, solo sus primeras líneas.
 - Las partidas guardadas y la caché de shaders van a `%LOCALAPPDATA%\larp\`, y la configuración empieza con los valores predeterminados de VODKA. Define `LARP_DATA_DIR` y `LARP_CACHE_DIR` para usar otras carpetas.
 
-### El launcher gráfico
+### El launcher
 
-El launcher de VODKA (`vodka-launcher.exe`, compilado por `scripts\build-release.ps1`, que además necesita Node.js y pnpm) **no se probó** en una tarjeta GTX 10. Al leer su código, no se ve nada que bloquee estas tarjetas. Dos advertencias si lo usas:
-
-- **No aceptes su oferta de actualización.** Instala el VODKA upstream, que no tiene soporte para GTX 10.
-- Usa una sola forma de iniciar el juego por cada carpeta de caché. El launcher define otras variables, y alternar entre las dos hace que el siguiente inicio vuelva a describir sus pipelines, lo que tarda un buen rato esa vez.
+`VODKA-GTX10.exe` es el launcher de VODKA hecho para estas tarjetas (ver «La forma fácil», arriba). Solo se actualiza desde este repositorio.
 
 ## ¿Algo sale mal?
 
@@ -202,7 +205,7 @@ No necesitas ninguno de estos para jugar. Cada uno se lee cuando se inicia el ju
 
 `.\scripts\build-release.ps1` compila `vodka.exe` (con `-C target-cpu=x86-64-v3`, así que la CPU necesita AVX2) y el launcher, y luego empaqueta `dist\vodka-win64.zip` con los shaders `no-rt`. Necesita Node.js, pnpm y WebView2 para el launcher. Consulta el [README de VODKA](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#build-from-source) para ver los detalles. Esa compilación y el launcher no se probaron en una tarjeta GTX 10.
 
-El zip de Releases se hace de otra forma, sin el launcher. Su `vodka.exe` sale del comando de "Compílalo tú mismo", paso 2, igual que la compilación probada. Junto a él están `start-gtx10.cmd`, `scripts\` (`get-runtimes.ps1` y `start-gtx10.ps1`), `shader-replace\` con `no-rt\`, los README, `CHANGELOG.md`, `LICENSE` y `licenses\`.
+El zip de Releases se hace con `.\scripts\package-gtx10.ps1`: compila el launcher desde este checkout, lo renombra `VODKA-GTX10.exe` y escribe `dist\gtx10\` con `vodka-gtx10-win64.zip`, `VODKA-GTX10.exe` y `SHA256SUMS.txt`. El motor no se recompila: el zip conserva byte a byte el `vodka.exe`, `start-gtx10.cmd`, `scripts\`, `shader-replace\` y `licenses\` del release anterior, con los README y el `CHANGELOG.md` de este checkout. Ese `vodka.exe` sale del comando de "Compílalo tú mismo", paso 2, igual que la compilación probada.
 
 Según la GPL-3.0, si publicas un binario, publica junto con él el código fuente exacto con el que se compiló.
 

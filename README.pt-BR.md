@@ -25,7 +25,27 @@ São quadros realmente renderizados: perfil Series S, saída em 1920×1080, FSR 
 - **Memória de vídeo:** o Series S usou cerca de 6,5–6,7 GB da placa de 8 GB. A própria alternativa ocupa cerca de 900 MB disso.
 - **RAM:** o processo usou cerca de 20 GB. Um arquivo de paginação grande ajuda (o PC Setup do VODKA pede um limite de confirmação de pelo menos 36 GB).
 
+## O jeito fácil: o launcher VODKA GTX 10
+
+Baixe o **`VODKA-GTX10.exe`** em [Releases](https://github.com/CrazzyScorpion/vodka-gtx10/releases) (em **Assets** do release mais novo) e abra. O assistente baixa o resto. Se o Windows mostrar **O Windows protegeu o computador** (Windows protected your PC), clique em **Mais informações** e depois em **Executar assim mesmo**: o programa não é assinado.
+
+O assistente tem sete passos:
+
+1. **Este PC**: confere a placa de vídeo, o driver, a memória, o espaço livre em disco, o AVX2 e o [runtime do Visual C++](https://aka.ms/vs/17/release/vc_redist.x64.exe), e diz o que falta.
+2. **Jogo**: escolha a pasta da versão de **Xbox Series** do jogo, a que tem o `MicrosoftGame.config`. O launcher nunca baixa nem altera arquivos do jogo.
+3. **Motor**: baixa o `vodka-gtx10-win64.zip` do release mais novo deste repositório, confere o SHA-256 dele com o `SHA256SUMS.txt` do release e instala em `%LOCALAPPDATA%\VODKA-GTX10`, ou em outra pasta sua. Depois reabre a partir de lá e cria um atalho **VODKA GTX 10** na Área de Trabalho e no menu Iniciar.
+4. **Componentes**: o Direct3D 12 Agility SDK, o SDL3, o FSR e o XeSS, cada um baixado do fabricante e conferido por SHA-256. O DLSS não é oferecido: ele precisa de uma placa RTX.
+5. **Configurações**: grava os ajustes testados numa GTX 1080, com **XeSS no modo qualidade** e **geração de quadros 2× do FSR**, a não ser que o jogo já tenha o próprio `settings.ini`. Ali dá para mudar a resolução, o upscaler, o modo e a geração de quadros; o F10 dentro do jogo muda o resto.
+6. **Shaders**: o motor traduz os shaders do jogo uma vez, em cerca de **5 minutos** na CPU de 12 threads do PC de teste (mais tempo com menos threads), e o PC fica ocupado nesse tempo. Depois disso, a tela inicial ainda prepara os gráficos por um tempo. Dá para pular este passo: aí a primeira abertura espera uns 20 minutos na tela inicial.
+7. **Jogar**.
+
+Se você fechar o launcher no meio, ele abre no primeiro passo que falta. Depois disso, ele é o launcher do dia a dia: abra o **VODKA GTX 10** pelo atalho. A página **Jogar** abre o jogo e avisa quando um driver novo da NVIDIA pede para compilar os shaders de novo. Em **Manutenção**, **Reparar a instalação** baixa de novo o motor e qualquer componente alterado, depois de um backup dos seus saves em `backups\`, e **Gerar um relatório** põe na Área de Trabalho um zip com os logs e os dados do PC, sem o seu nome de usuário do Windows, para anexar a uma issue. O launcher só se atualiza a partir deste repositório, e nada no assistente pede direitos de administrador.
+
+Você precisa do que "O que você precisa" lista abaixo; os downloads ficam por conta do launcher. O jeito com script, abaixo, continua valendo: o zip do release ainda traz o `start-gtx10.cmd`, e uma pasta montada com ele fica separada da do launcher.
+
 ## Jogar, passo a passo
+
+Este é o caminho sem o launcher: o zip e um script.
 
 Não precisa saber programar nem rodar nada como administrador. Nada é instalado: o programa, o que ele baixa, os seus saves e o cache de shaders ficam todos numa pasta só.
 
@@ -131,12 +151,9 @@ Start-Process .\vodka.exe -NoNewWindow -Wait `
 - O `play-errors.log` recebe as mensagens, os avisos e os erros da camada; o `play.log`, só as primeiras linhas dela.
 - Os saves e o cache de shaders ficam em `%LOCALAPPDATA%\larp\`, e as configurações começam nos padrões do VODKA. Use `LARP_DATA_DIR` e `LARP_CACHE_DIR` para outras pastas.
 
-### O launcher gráfico
+### O launcher
 
-O launcher do VODKA (`vodka-launcher.exe`) é gerado pelo `scripts\build-release.ps1`, que também precisa de Node.js e pnpm. Ele **não foi testado** numa GTX 10. Pelo código, nada nele barra essas placas. Dois avisos para quem usar:
-
-- **Não aceite a oferta de atualização.** Ela instala o VODKA original, que não tem suporte à GTX 10.
-- Use um só jeito de abrir o jogo para cada pasta de cache. O launcher define outras variáveis, e alternar entre os dois faz a abertura seguinte descrever os pipelines de novo, o que demora uma vez.
+O `VODKA-GTX10.exe` é o launcher do VODKA feito para essas placas (veja "O jeito fácil", acima). Ele só se atualiza a partir deste repositório. Ele guarda a instalação, os saves e o cache numa pasta própria, separada de uma pasta montada com o `start-gtx10.cmd`: use um dos dois em cada pasta.
 
 ## Deu algo errado?
 
@@ -162,6 +179,8 @@ O launcher do VODKA (`vodka-launcher.exe`) é gerado pelo `scripts\build-release
 | Travadas ou falta de memória de vídeo numa placa com menos de 8 GB | Não testado. Use `LARP_MESH_WINDOWS=12` (veja "As configurações iniciais"), que libera cerca de 400 MB, e feche overlays e navegadores. |
 
 Ao relatar um problema, diga a placa, o driver, a versão do Windows e o perfil de console, e anexe o `logs\play.log`, ou o `logs\play-previous.log` se você abriu o jogo de novo depois do problema: ele guarda o log da partida anterior. Sem o script, anexe o `play.log` e o `play-errors.log`.
+
+Com o launcher, **Gerar um relatório**, na página Jogar, monta esse zip para você: os logs, os dados do PC e as configurações do launcher, sem o seu nome de usuário do Windows.
 
 ## Como funciona
 
@@ -202,7 +221,7 @@ Nenhuma é necessária para jogar. Cada uma é lida quando o jogo abre.
 
 O `.\scripts\build-release.ps1` compila o `vodka.exe` (com `-C target-cpu=x86-64-v3`, então a CPU precisa de AVX2) e o launcher, e monta `dist\vodka-win64.zip` com os shaders `no-rt`. Para o launcher, ele precisa de Node.js, pnpm e WebView2. Os detalhes estão no [README do VODKA](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#build-from-source). Esse build e o launcher não foram testados numa GTX 10.
 
-O zip em Releases é gerado de outro jeito, sem o launcher. O `vodka.exe` dele vem do comando do passo 2 de "Compilar você mesmo", como no build testado. Ao lado dele estão o `start-gtx10.cmd`, `scripts\` (`get-runtimes.ps1` e `start-gtx10.ps1`), `shader-replace\` com `no-rt\`, os READMEs, `CHANGELOG.md`, `LICENSE` e `licenses\`.
+O zip em Releases é gerado pelo `.\scripts\package-gtx10.ps1 -EngineZip <o vodka-gtx10-win64.zip do release anterior> -ExpectedEngineSha256 <o SHA-256 dele>`. Ele compila o launcher a partir deste checkout (Node.js, pnpm via corepack e Rust), renomeia para `VODKA-GTX10.exe` e grava `dist\gtx10\` com `vodka-gtx10-win64.zip`, `VODKA-GTX10.exe` e `SHA256SUMS.txt`. O motor não é recompilado: o zip mantém byte a byte o `vodka.exe`, o `start-gtx10.cmd`, `scripts\`, `shader-replace\` com `no-rt\`, `LICENSE` e `licenses\` do release anterior, acrescenta o launcher e pega os READMEs e o `CHANGELOG.md` deste checkout. O script confere que o `vodka.exe` não mudou. Esse `vodka.exe` vem do comando do passo 2 de "Compilar você mesmo", como no build testado.
 
 Pela GPL-3.0, quem publicar um binário deve publicar junto o código exato usado para gerá-lo.
 

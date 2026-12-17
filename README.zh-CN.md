@@ -25,7 +25,13 @@ VODKA 是 `larp`（一个 Xbox Series 兼容层）的 Windows x64 fork。**这�
 - **显存：** Series S 配置占用了这张 8 GB 显卡约 6.5–6.7 GB 显存。其中回退方案本身占用约 900 MB。
 - **内存：** 进程占用约 20 GB。较大的页面文件会有帮助（VODKA 的 PC Setup 要求提交限制至少为 36 GB）。
 
+## 简单方式：VODKA GTX 10 启动器
+
+从 [Releases](https://github.com/CrazzyScorpion/vodka-gtx10/releases) 下载 **`VODKA-GTX10.exe`** 并打开，其余内容由安装向导下载。如果 Windows 显示 **Windows 已保护你的电脑**，点击**更多信息**，再点击**仍要运行**（该程序没有签名）。向导分七步：检查电脑，选择游戏 Xbox Series 版本的文件夹，把引擎（经 SHA-256 校验）安装到 `%LOCALAPPDATA%\VODKA-GTX10`，下载组件（Agility SDK、SDL3、FSR 和 XeSS），写入在 GTX 1080 上测试过的设置（XeSS 质量模式，FSR 2× 帧生成），并编译着色器：在 12 线程处理器上约 5 分钟。跳过这一步的话，首次启动会在开始画面等待约 20 分钟。`start-gtx10.cmd` 仍然可用，见下文。
+
 ## 一步步开始游玩
+
+这是不用启动器的方式：zip 加脚本。
 
 不需要会编程，也不需要以管理员身份运行任何东西。不会安装任何东西：程序本身、它下载的文件、你的存档和着色器缓存都放在同一个文件夹里。
 
@@ -131,12 +137,9 @@ Start-Process .\vodka.exe -NoNewWindow -Wait `
 - `play-errors.log` 会记录兼容层的消息、警告和错误；`play.log` 只记录它最开始的几行。
 - 存档和着色器缓存保存在 `%LOCALAPPDATA%\larp\`，设置的初始值是 VODKA 的默认值。设置 `LARP_DATA_DIR` 和 `LARP_CACHE_DIR` 可以改用其他文件夹。
 
-### 图形界面启动器
+### 启动器
 
-VODKA 的启动器（`vodka-launcher.exe`，由 `scripts\build-release.ps1` 构建，该脚本还需要 Node.js 和 pnpm）在 GTX 10 显卡上**未经测试**。从代码来看，其中没有任何会阻止这些显卡运行的内容。如果你要使用它，请注意两点：
-
-- **不要接受它提示的更新。** 它会安装上游 VODKA，而上游版本不支持 GTX 10。
-- 同一个缓存文件夹只用一种方式启动游戏。启动器会设置不同的变量，在两种方式之间切换会让下一次启动重新描述其 pipeline，这一次会花上一段时间。
+`VODKA-GTX10.exe` 是为这些显卡制作的 VODKA 启动器（见上文“简单方式”）。它只从本仓库更新。
 
 ## 出问题了？
 
@@ -202,7 +205,7 @@ VODKA 的启动器（`vodka-launcher.exe`，由 `scripts\build-release.ps1` 构�
 
 `.\scripts\build-release.ps1` 会构建 `vodka.exe`（使用 `-C target-cpu=x86-64-v3`，因此 CPU 需要支持 AVX2）和启动器，然后打包出包含 `no-rt` 着色器的 `dist\vodka-win64.zip`。启动器需要 Node.js、pnpm 和 WebView2。详情请见 [VODKA 的 README](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#build-from-source)。该构建方式和启动器都未在 GTX 10 显卡上测试过。
 
-Releases 上的 zip 是用另一种方式制作的，不包含启动器。其中的 `vodka.exe` 来自“自己构建”第 2 步中的命令，测试所用的构建也是这样得到的。它旁边是 `start-gtx10.cmd`、`scripts\`（`get-runtimes.ps1` 和 `start-gtx10.ps1`）、带有 `no-rt\` 的 `shader-replace\`、各语言的 README、`CHANGELOG.md`、`LICENSE` 和 `licenses\`。
+Releases 上的 zip 由 `.\scripts\package-gtx10.ps1` 生成：它从当前检出构建启动器，重命名为 `VODKA-GTX10.exe`，并在 `dist\gtx10\` 中写入 `vodka-gtx10-win64.zip`、`VODKA-GTX10.exe` 和 `SHA256SUMS.txt`。引擎不会重新构建：zip 逐字节保留上一个发布的 `vodka.exe`、`start-gtx10.cmd`、`scripts\`、`shader-replace\` 和 `licenses\`，README 和 `CHANGELOG.md` 则来自当前检出。这个 `vodka.exe` 来自“自己构建”第 2 步中的命令，与测试所用的构建相同。
 
 根据 GPL-3.0，如果你发布二进制文件，请同时发布构建它所用的完全一致的源代码。
 
