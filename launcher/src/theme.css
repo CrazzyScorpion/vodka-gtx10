@@ -18,7 +18,7 @@
  *   --accent         Primary interactive fill (Play button, active ticks)
  *   --accent-fg      Foreground ink on top of --accent
  *   --ok             Configured / verified readiness indicator
- *   --warn           Missing / caution / stderr indicator
+ *   --warn           Missing / caution / warning log line
  *   --danger         Error / destructive indicator
  * ============================================================================ */
 

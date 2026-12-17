@@ -32,6 +32,7 @@ import {
 } from './controls'
 import { LAUNCHER_LANGUAGES, localizeTree, setLanguage, t, watchTranslations } from './i18n'
 import { RUNTIME_COUNT } from './wizard-steps'
+import { logTag } from './console-lines'
 import { runWizard, type WizardEnd } from './wizard'
 import {
   applyThemeToDocument,
@@ -2545,8 +2546,10 @@ function formatPlainLog(line: StoredLogLine): string {
 
 function createLogRowElement(line: StoredLogLine): HTMLDivElement {
   const row = document.createElement('div')
+  const tag = logTag(line.source, line.text)
   row.className = 'log-row'
   row.dataset.source = line.source
+  row.dataset.level = tag.level
   // What the game and the engine printed stays as they printed it.
   row.translate = false
 
@@ -2556,7 +2559,7 @@ function createLogRowElement(line: StoredLogLine): HTMLDivElement {
 
   const src = document.createElement('span')
   src.className = 'log-src'
-  src.textContent = line.source === 'stdout' ? 'OUT' : line.source === 'stderr' ? 'ERR' : 'SYS'
+  src.textContent = tag.label
 
   const msg = document.createElement('span')
   msg.className = 'log-msg'

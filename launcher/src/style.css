@@ -2231,8 +2231,14 @@ dd {
   user-select: none;
 }
 
-.log-row[data-source="stderr"] .log-src,
-.log-row[data-source="stderr"] .log-msg {
+/* By the level the engine wrote (`console-lines.ts`): its whole log comes on stderr. */
+.log-row[data-level="error"] .log-src,
+.log-row[data-level="error"] .log-msg {
+  color: var(--danger);
+}
+
+.log-row[data-level="warn"] .log-src,
+.log-row[data-level="warn"] .log-msg {
   color: var(--warn);
 }
 
