@@ -356,6 +356,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
 
+    // The install's own bindings.ini, where the wizard points, starts with the default keys
+    // at the first start; a file the player picked anywhere else still has to exist.
+    if paths.bindings == root.join("bindings.ini") && !paths.bindings.is_file() {
+        crate::bindings::save(&paths.bindings, crate::bindings::Bindings::default())
+            .context("Creating bindings.ini in the install folder")?;
+    }
     config::validate_path("bindings", &paths.bindings)?;
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LARP_DATA_DIR", data);
@@ -1107,6 +1113,56 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    /// A config whose engine is installed in `root` and whose game is in `game`.
+    fn installed(root: &Path, game: &Path, bindings: PathBuf) -> Config {
+        fs::create_dir_all(root).unwrap();
+        fs::create_dir_all(game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        Config {
+            paths: config::Paths {
+                game_dir: game.to_owned(),
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                bindings,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn play_makes_the_install_bindings_file_when_it_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("VODKA-GTX10");
+        let game = temp.path().join("game");
+        let config = installed(&root, &game, root.join("bindings.ini"));
+
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LARP_MNK_BINDINGS")],
+            Some(root.join("bindings.ini").as_os_str())
+        );
+        assert!(root.join("bindings.ini").is_file());
+        assert!(!game.join("bindings.ini").exists());
+    }
+
+    #[test]
+    fn a_missing_bindings_file_the_player_chose_is_still_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("VODKA-GTX10");
+        let game = temp.path().join("game");
+        let chosen = temp.path().join("mine").join("custom.ini");
+        let config = installed(&root, &game, chosen.clone());
+
+        let error = prepare_command(&config, &root, Kind::Play).unwrap_err();
+
+        assert_eq!(error.to_string(), "Select an existing .ini file");
+        assert!(!chosen.exists());
     }
 
     #[test]
