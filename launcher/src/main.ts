@@ -637,9 +637,10 @@ function ingestLogMetrics(line: LogLine): void {
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return esc(t('PC Setup'))
   if (tab !== 'Play') return esc(t(tab))
-  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
+  // Constant markup, translated whole: the table holds it with its tags.
+  if (process?.active && process.kind === 'play') return t('Playing <b>GTA VI</b>')
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
-  if (!ready) return 'Set up <b>VODKA</b>'
+  if (!ready) return t('Set up <b>VODKA</b>')
   return esc(t('Ready to play'))
 }
 
