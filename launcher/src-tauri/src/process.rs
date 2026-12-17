@@ -1134,6 +1134,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_install_can_build_shaders_and_press_play() {
+        // The config the wizard writes when it installs from nothing, on a folder laid out
+        // like the engine zip: both of the wizard's launches must take it as it is.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("VODKA-GTX10");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(root.join("vodka.exe"), b"exe").unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = crate::install::installed_config(&root, &game, "pt-BR");
+
+        config.validate().unwrap();
+        assert_eq!(runtime_dir(&config.paths.larp_exe).unwrap(), root);
+        prepare_command(&config, &root, Kind::Shaders).unwrap();
+        prepare_command(&config, &root, Kind::Play).unwrap();
+    }
+
+    #[test]
     fn play_makes_the_install_bindings_file_when_it_is_missing() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("VODKA-GTX10");

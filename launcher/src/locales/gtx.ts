@@ -106,6 +106,7 @@ export const gtxPtBR: Record<string, string> = {
   Picture: 'Imagem',
   'frame generation {0}': 'geração de quadros {0}',
   'frame generation off': 'geração de quadros desligada',
+  'Creating bindings.ini in the install folder': 'Criando o bindings.ini na pasta de instalação',
   Built: 'Compilados',
   'Skipped: the first start takes about 20 minutes': 'Pulados: a primeira abertura leva cerca de 20 minutos',
   'Everything is in place. The launcher also made a "VODKA GTX 10" shortcut on the Desktop and in the Start menu.':
