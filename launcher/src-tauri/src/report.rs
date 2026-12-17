@@ -15,18 +15,21 @@ use crate::pccheck::PcReport;
 /// The most of each log a report keeps: its end, where the problem is.
 const LOG_TAIL: usize = 4 << 20;
 
-/// Takes the Windows user out of `text`: `profile` (as written, or JSON-escaped) becomes
-/// `%USERPROFILE%`, then any other `\<user>\` folder becomes `\%USERNAME%\`. ASCII letters
-/// match in any case, as Windows paths do.
+/// Takes the Windows user out of `text`: `profile` (as written, JSON-escaped, or with
+/// forward slashes, as in a `file:///` URL) becomes `%USERPROFILE%`, then any other
+/// `\<user>\` or `/<user>/` folder becomes `\%USERNAME%\`. ASCII letters match in any case,
+/// as Windows paths do.
 pub fn scrub(text: &str, profile: &str, user: &str) -> String {
     let mut text = text.to_owned();
     if !profile.is_empty() {
         text = replace_any_case(&text, &profile.replace('\\', r"\\"), "%USERPROFILE%");
         text = replace_any_case(&text, profile, "%USERPROFILE%");
+        text = replace_any_case(&text, &profile.replace('\\', "/"), "%USERPROFILE%");
     }
     if !user.is_empty() {
         text = replace_any_case(&text, &format!(r"\\{user}\\"), r"\\%USERNAME%\\");
         text = replace_any_case(&text, &format!(r"\{user}\"), r"\%USERNAME%\");
+        text = replace_any_case(&text, &format!("/{user}/"), "/%USERNAME%/");
     }
     text
 }
@@ -112,6 +115,13 @@ mod tests {
             scrub(r"C:\Users\Bob\x C:\Users\Bob\y", r"C:\Users\Bob", "Bob"),
             r"%USERPROFILE%\x %USERPROFILE%\y"
         );
+    }
+
+    #[test]
+    fn paths_with_forward_slashes_are_scrubbed() {
+        let text = "url file:///C:/Users/João/AppData/Local/VODKA-GTX10/index.html and D:/Users/João/x";
+        let clean = scrub(text, r"C:\Users\João", "João");
+        assert_eq!(clean, "url file:///%USERPROFILE%/AppData/Local/VODKA-GTX10/index.html and D:/Users/%USERNAME%/x");
     }
 
     #[test]

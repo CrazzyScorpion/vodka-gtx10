@@ -118,9 +118,22 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     ));
 }
 
-/// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
-/// indicates the profile needs administrator privileges to be created/updated.
+/// What Play does after `vodka.exe nvprofile`, run without elevation.
+#[derive(Debug, PartialEq, Eq)]
+enum NvprofileOnPlay {
+    Nothing,
+    /// The profile needs administrator rights: say so and start the game without it.
+    Explain,
+}
+
+/// The GTX edition never asks for administrator rights on Play (the spec's basic flow):
+/// writing the profile is PC Setup's optional fix. The tested GTX 1080 played without it.
+fn nvprofile_on_play(code: Option<i32>) -> NvprofileOnPlay {
+    if code == Some(2) { NvprofileOnPlay::Explain } else { NvprofileOnPlay::Nothing }
+}
+
+/// Registers the NVIDIA driver shader-heap profile for `vodka.exe` before Play when that
+/// needs no elevation; otherwise notes that PC Setup can apply it.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
         .gpu
@@ -131,14 +144,11 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
         return;
     };
-    if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
-        } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
-        }
+    if nvprofile_on_play(status.code()) == NvprofileOnPlay::Explain {
+        output.note(
+            "The NVIDIA driver shader heap profile is not set: writing it needs administrator rights. \
+             The game starts without it; PC Setup -> NVIDIA profile applies it if 0x887A0005 resets appear.",
+        );
     }
 }
 
@@ -1043,6 +1053,14 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_never_asks_for_administrator() {
+        // Exit code 2: the profile needs administrator rights to be written.
+        assert_eq!(nvprofile_on_play(Some(2)), NvprofileOnPlay::Explain);
+        assert_eq!(nvprofile_on_play(Some(0)), NvprofileOnPlay::Nothing);
+        assert_eq!(nvprofile_on_play(None), NvprofileOnPlay::Nothing);
+    }
 
     #[test]
     fn shaders_are_translated_without_pipelines() {

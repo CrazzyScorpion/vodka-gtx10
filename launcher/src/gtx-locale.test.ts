@@ -1,15 +1,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { extraLocales } from './locales/extra.ts'
-import { gtxPtBR, gtxPtBRPatterns, translateText } from './locales/gtx.ts'
+import { readdirSync } from 'node:fs'
+import { extraLocales, zhCNExtra } from './locales/extra.ts'
+import { gtxPtBR, gtxPtBRPatterns, translateShown, translateText } from './locales/gtx.ts'
+import { ptBRShell } from './locales/pt-BR.ts'
+import { zhCN } from './locales/zh-CN.ts'
 
 const here = new URL('.', import.meta.url)
 const read = (path: string) => readFileSync(new URL(path, here), 'utf8')
 /** Rust source without its test module: test strings are not shown to anyone. */
 const rust = (name: string) => read(`../src-tauri/src/${name}`).split('#[cfg(test)]')[0]
 
-const table: Record<string, string> = { ...extraLocales['pt-BR'], ...gtxPtBR }
+const table: Record<string, string> = { ...ptBRShell, ...extraLocales['pt-BR'], ...gtxPtBR }
 const translate = (text: string) => translateText(text, table, gtxPtBRPatterns)
 
 /** Every literal key passed to t() in a TypeScript file. */
@@ -67,6 +70,59 @@ test('the problems, folder errors and progress the wizard shows are translated',
   ]
   assert.ok(keys.length > 25, `only ${keys.length} keys found`)
   assert.deepEqual(untranslated(keys), [])
+})
+
+test('every text of the upstream launcher has a Brazilian Portuguese translation', () => {
+  // The keys the Simplified Chinese table covers are the launcher's whole interface.
+  const keys = [...Object.keys(zhCN), ...Object.keys(zhCNExtra)]
+  assert.ok(keys.length > 900, `only ${keys.length} keys found`)
+  assert.deepEqual(untranslated(keys), [])
+})
+
+/** Literals that never reach the screen: process-output matchers, commands, report lines. */
+const NOT_SHOWN = new Set([
+  'titan xp', 'Program Files', 'Program Files (x86)', 'LARP Launcher/0.1', 'panicked at ', 'larp: unhandled exception',
+  'title said:', 'unrecognized subcommand', 'unknown command', 'unexpected argument', 'unknown subcommand',
+  'paging file is too small', 'llvm error: out of memory', 'd3d12 xdxr error', 'out of memory', ' translated of ',
+  'rest is not empty', 'settings.ini has a folder',
+])
+
+/** The English sentences in the backend's code, outside its tests, logs and commands. */
+function backendSentences(source: string): string[] {
+  const found: string[] = []
+  for (const line of source.split('\n')) {
+    const code = line.trim()
+    if (code.startsWith('//') || /\b(println!|eprintln!|log::|tracing::|\.arg\(|\.args\(|env::var|Command::new|#\[|\.header\(|\.join\(")/.test(code)) continue
+    for (const [, literal] of code.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+      if (/https?:\/\/|\\\\|^[a-z0-9_./-]+$/.test(literal) || !/[A-Za-z]{3,}[^A-Za-z"]+[A-Za-z]{2,}/.test(literal)) continue
+      if (!/[a-z]{3,}/.test(literal) || !literal.trim().includes(' ') || /^(#|\$p|\(Get-PSDrive|HKLM)/.test(literal)) continue
+      if (literal.includes('\\n') || NOT_SHOWN.has(literal)) continue
+      found.push(literal.replace(/\\"/g, '"').replace(/\{[^{}]*\}/g, 'C:\\Jogos\\x.exe'))
+    }
+  }
+  return found
+}
+
+test('every message the backend sends to the screen has a Brazilian Portuguese translation', () => {
+  const files = readdirSync(new URL('../src-tauri/src/', here)).filter(name => name.endsWith('.rs'))
+  const keys = files.flatMap(name => backendSentences(rust(name)))
+  assert.ok(keys.length > 250, `only ${keys.length} sentences found`)
+  assert.deepEqual(untranslated(keys), [])
+})
+
+test('a text the shell writes without t() is translated where it is shown, spaces kept', () => {
+  const shown = (text: string) => translateShown(text, table, gtxPtBRPatterns)
+  assert.equal(shown('\n      All settings  '), `\n      ${table['All settings']}  `)
+  assert.equal(shown('Reset Window mode'), table['Reset {0}'].replace('{0}', table['Window mode']))
+  assert.equal(shown('4/4 runtimes verified'), table['{0}/{1} runtimes verified'].replace('{0}', '4').replace('{1}', '4'))
+  assert.equal(shown('Shadows & Ray Tracing · 15'), `${table['Shadows & Ray Tracing']} · 15`)
+  assert.equal(shown('C:\\Jogos\\GTA6'), 'C:\\Jogos\\GTA6')
+  assert.equal(shown('  42 '), '  42 ')
+})
+
+test('a translation is never translated again, so the shown text settles', () => {
+  const again = Object.entries(table).filter(([key, value]) => value !== key && translate(value) !== value)
+  assert.deepEqual(again.map(([key, value]) => `${key} -> ${value} -> ${translate(value)}`), [])
 })
 
 test('a message with a path in it is translated around the path', () => {

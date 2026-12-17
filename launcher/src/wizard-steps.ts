@@ -32,3 +32,12 @@ export function canAdvance(step: WizardStep, f: WizardFacts): boolean {
 export function firstPending(f: WizardFacts): WizardStep {
   return STEPS.find((step) => !canAdvance(step, f)) ?? 'play'
 }
+
+/**
+ * Whether the engine step is done: only an install the wizard finished counts. A `vodka.exe`
+ * beside a launcher opened from an extracted zip does not, so Install still runs there and
+ * the saves, the cache and the shortcuts end up in that folder.
+ */
+export function engineInstalled(cfg: { paths: { larpExe: string }; wizard: { installDir: string } }): boolean {
+  return !!cfg.paths.larpExe && !!cfg.wizard.installDir
+}

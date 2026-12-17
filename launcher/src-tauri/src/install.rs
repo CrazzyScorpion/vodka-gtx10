@@ -69,7 +69,34 @@ pub fn check_install_dir(dir: &Path, game_dir: &Path) -> Result<()> {
     if !writable {
         bail!("Windows does not let this folder be written to. Choose a folder of your own, such as C:\\Games\\VODKA-GTX10.");
     }
+    let free_mb = crate::pcsetup::free_gb(dir).map(|gb| (gb * 1024.0) as u64);
+    ensure!(
+        space_is_enough(free_mb, dir.join("vodka.exe").is_file()),
+        "Not enough free space on this drive: VODKA GTX 10 needs about 6 GB for the engine and its shader cache. Choose a folder on another drive."
+    );
     Ok(())
+}
+
+/// Whether the install folder's drive has room for the engine and its cache. Free space
+/// that cannot be read does not block, and an install already in the folder keeps its room.
+fn space_is_enough(free_mb: Option<u64>, installed: bool) -> bool {
+    installed || free_mb.is_none_or(|free| free >= crate::pccheck::DISK_NEEDED_MB)
+}
+
+/// The folder the engine goes in when the person picks `chosen`. A folder that already
+/// holds other things (such as `D:\Jogos`) gets a `VODKA-GTX10` folder of its own, so the
+/// engine's files do not spread among them. An empty or new folder, one already named
+/// `VODKA-GTX10`, or an install is used as it is.
+pub fn install_target(chosen: &Path) -> PathBuf {
+    let named = chosen
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(gtx::INSTALL_FOLDER));
+    let holds_other_things = fs::read_dir(chosen).is_ok_and(|mut entries| entries.next().is_some());
+    if holds_other_things && !named && !chosen.join("vodka.exe").is_file() {
+        chosen.join(gtx::INSTALL_FOLDER)
+    } else {
+        chosen.to_owned()
+    }
 }
 
 /// The installed launcher's config: everything in `install_dir`, the game as chosen,
@@ -80,6 +107,8 @@ pub fn installed_config(install_dir: &Path, game_dir: &Path, language: &str) -> 
     cfg.paths.larp_exe = install_dir.join("vodka.exe");
     cfg.paths.data_dir = install_dir.join("data");
     cfg.paths.cache_dir = install_dir.join("cache");
+    // Beside vodka.exe, as the engine keeps it on its own: never in the game folder.
+    cfg.paths.bindings = install_dir.join("bindings.ini");
     cfg.launch.console = "series-s".into();
     cfg.launch.resolution = "1920x1080".into();
     cfg.language = language.into();
@@ -166,6 +195,43 @@ mod tests {
 
     fn stamp(driver: &str) -> ShaderStamp {
         ShaderStamp { driver: driver.into(), engine_sha256: "ab".repeat(32) }
+    }
+
+    #[test]
+    fn the_install_drive_needs_room_unless_it_holds_the_install() {
+        let needed = crate::pccheck::DISK_NEEDED_MB;
+        assert!(!space_is_enough(Some(needed - 1), false));
+        assert!(space_is_enough(Some(needed), false));
+        // Unknown free space does not block; an install already there keeps its room.
+        assert!(space_is_enough(None, false));
+        assert!(space_is_enough(Some(needed - 1), true));
+    }
+
+    #[test]
+    fn a_folder_with_other_files_gets_a_vodka_gtx10_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let games = temp.path().join("Jogos");
+        fs::create_dir_all(games.join("Outro jogo")).unwrap();
+        assert_eq!(install_target(&games), games.join("VODKA-GTX10"));
+        // An empty or new folder, or one that holds an install, is used as it is.
+        let empty = temp.path().join("Vazia");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(install_target(&empty), empty);
+        let new = temp.path().join("Nova");
+        assert_eq!(install_target(&new), new);
+        let named = temp.path().join("VODKA-GTX10");
+        fs::create_dir_all(named.join("cache")).unwrap();
+        assert_eq!(install_target(&named), named);
+        let installed = temp.path().join("Instalação GTX");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("vodka.exe"), b"").unwrap();
+        assert_eq!(install_target(&installed), installed);
+    }
+
+    #[test]
+    fn the_installed_config_keeps_the_bindings_in_the_install() {
+        let cfg = installed_config(Path::new(r"C:\VODKA-GTX10"), Path::new(r"D:\Game"), "pt-BR");
+        assert_eq!(cfg.paths.bindings, Path::new(r"C:\VODKA-GTX10").join("bindings.ini"));
     }
 
     #[test]

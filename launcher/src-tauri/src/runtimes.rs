@@ -445,28 +445,26 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         }
         return Ok(());
     }
-    let mut errors = Vec::new();
-    for package in PACKAGES {
-        let current = status(root, package);
-        if current.status == State::Missing
-            && let Err(error) = install_one(app, &client, root, package, &current)
-        {
-            errors.push(format!("{}: {error:#}", package.title));
-        }
-    }
-    ensure!(errors.is_empty(), "{}", errors.join("\n"));
-    Ok(())
+    // Every package is required and pinned in this edition: "install all" also replaces
+    // changed files, or the wizard's components step could never be passed.
+    install_all(app, &client, root)
 }
 
 /// Installs again every runtime that is not verified: missing, or with changed files.
 pub fn repair(app: &AppHandle, root: &Path) -> Result<()> {
-    let client = client()?;
+    install_all(app, &client()?, root)
+}
+
+/// The runtimes that are not verified in `root`: missing, or with changed files.
+fn to_install(root: &Path) -> Vec<&'static Package> {
+    PACKAGES.iter().filter(|package| status(root, package).status != State::Verified).collect()
+}
+
+fn install_all(app: &AppHandle, client: &Client, root: &Path) -> Result<()> {
     let mut errors = Vec::new();
-    for package in PACKAGES {
+    for package in to_install(root) {
         let current = status(root, package);
-        if current.status != State::Verified
-            && let Err(error) = install_one(app, &client, root, package, &current)
-        {
+        if let Err(error) = install_one(app, client, root, package, &current) {
             errors.push(format!("{}: {error:#}", package.title));
         }
     }
@@ -525,6 +523,19 @@ mod tests {
         assert_eq!(ids, ["agility", "sdl", "fsr", "xess"]);
         let required: Vec<_> = list.iter().map(|s| s.required).collect();
         assert_eq!(required, [true, true, true, true]);
+    }
+
+    #[test]
+    fn download_all_also_replaces_changed_files() {
+        // Every file of SDL3 present, one of them changed: "Installed", not "Missing".
+        let temp = tempfile::tempdir().unwrap();
+        let sdl = lookup("sdl").unwrap();
+        for member in sdl.members {
+            fs::write(temp.path().join(member.name), b"changed").unwrap();
+        }
+        assert!(status(temp.path(), sdl).status == State::Installed);
+        let ids: Vec<_> = to_install(temp.path()).iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["agility", "sdl", "fsr", "xess"]);
     }
 
     #[test]

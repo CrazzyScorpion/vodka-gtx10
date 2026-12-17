@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { STEPS, canAdvance, firstPending } from './wizard-steps.ts'
+import { STEPS, canAdvance, engineInstalled, firstPending } from './wizard-steps.ts'
 
 const ok = { pcBlocking: 0, gameOk: true, engineOk: true, requiredRuntimesOk: true, shadersDone: true, shadersSkipped: false }
 
@@ -27,4 +27,15 @@ test('a closed launcher comes back at the first pending step', () => {
   assert.equal(firstPending({ ...ok, shadersDone: false }), 'shaders')
   assert.equal(firstPending({ ...ok, shadersDone: false, shadersSkipped: true }), 'play')
   assert.equal(firstPending(ok), 'play')
+})
+
+test('the engine counts as installed only after the wizard installed it', () => {
+  // vodka.exe beside a launcher opened from an extracted zip: Install still runs, so saves
+  // and cache go to that folder and the shortcuts are made.
+  assert.equal(engineInstalled({ paths: { larpExe: 'D:\\vodka-gtx10\\vodka.exe' }, wizard: { installDir: '' } }), false)
+  assert.equal(engineInstalled({ paths: { larpExe: '' }, wizard: { installDir: 'D:\\VODKA-GTX10' } }), false)
+  assert.equal(
+    engineInstalled({ paths: { larpExe: 'D:\\VODKA-GTX10\\vodka.exe' }, wizard: { installDir: 'D:\\VODKA-GTX10' } }),
+    true,
+  )
 })

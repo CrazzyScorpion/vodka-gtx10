@@ -22,6 +22,21 @@ fn latest_api() -> String {
     format!("https://api.github.com/repos/{REPO}/releases/latest")
 }
 
+/// Which release the engine comes from: the latest for an install, the running launcher's
+/// own for a repair, which puts the install back as it was and is not an update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineRelease {
+    Latest,
+    Running,
+}
+
+fn engine_api(which: EngineRelease) -> String {
+    match which {
+        EngineRelease::Latest => latest_api(),
+        EngineRelease::Running => format!("https://api.github.com/repos/{REPO}/releases/tags/v{CURRENT_VERSION}"),
+    }
+}
+
 fn latest_page() -> String {
     format!("https://github.com/{REPO}/releases/latest")
 }
@@ -233,9 +248,14 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// The latest release of the GTX 10 fork on GitHub.
 pub fn check() -> Result<UpdateInfo> {
+    fetch_release(&latest_api())
+}
+
+/// The release the GitHub API names at `api`.
+fn fetch_release(api: &str) -> Result<UpdateInfo> {
     let client = http_client(Duration::from_secs(20))?;
     let request = client
-        .get(latest_api())
+        .get(api)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     let name = "GitHub";
@@ -661,12 +681,12 @@ fn install_engine_from(
     Ok(info)
 }
 
-/// Installs (or repairs) the engine in `install_dir` from the latest release, or from the
-/// folder `VODKA_GTX10_LOCAL_RELEASE` names. Accepts the version already installed.
-pub fn install_engine(app: &AppHandle, install_dir: &Path) -> Result<UpdateInfo> {
+/// Installs (or repairs) the engine in `install_dir` from the release `which` names, or
+/// from the folder `VODKA_GTX10_LOCAL_RELEASE` names. Accepts the version already installed.
+pub fn install_engine(app: &AppHandle, install_dir: &Path, which: EngineRelease) -> Result<UpdateInfo> {
     let source = match std::env::var_os(gtx::LOCAL_RELEASE_ENV).filter(|v| !v.is_empty()) {
         Some(dir) => ReleaseSource::LocalDir(PathBuf::from(dir)),
-        None => ReleaseSource::GitHub(check()?),
+        None => ReleaseSource::GitHub(fetch_release(&engine_api(which))?),
     };
     install_engine_from(&source, install_dir, |stage, message, bytes, total| {
         emit_progress(app, stage, message, bytes, total)
@@ -754,6 +774,15 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn repair_takes_the_running_version_not_the_latest() {
+        assert_eq!(
+            engine_api(EngineRelease::Running),
+            format!("https://api.github.com/repos/CrazzyScorpion/vodka-gtx10/releases/tags/v{CURRENT_VERSION}")
+        );
+        assert_eq!(engine_api(EngineRelease::Latest), latest_api());
+    }
 
     #[test]
     fn semver_ordering_handles_v_prefix_and_prereleases() {

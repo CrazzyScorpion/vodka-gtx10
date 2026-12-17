@@ -141,7 +141,7 @@ export const gtxPtBR: Record<string, string> = {
   'Fine-tune individual background, surface, text, and accent colors for both launcher and overlays.':
     'Ajuste uma a uma as cores de fundo, superfície, texto e destaque do launcher e dos overlays.',
   'Project on GitHub': 'Projeto no GitHub',
-  'Report a problem': 'Relatar um problema',
+  'Report a problem': 'Relatar problema',
   'GitHub issues': 'Issues no GitHub',
   'Based on VODKA by skuza': 'Baseado no VODKA, de skuza',
 
@@ -166,7 +166,8 @@ export const gtxPtBR: Record<string, string> = {
     'Esta placa de vídeo não é compatível. O VODKA GTX 10 precisa de uma placa NVIDIA GeForce GTX 10.',
   'This processor has no AVX2, which vodka.exe needs.': 'Este processador não tem AVX2, que o vodka.exe exige.',
   'The Microsoft Visual C++ 2015–2022 x64 runtime is missing.': 'Falta o runtime x64 do Microsoft Visual C++ 2015–2022.',
-  'Not enough free disk space.': 'Não há espaço livre suficiente em disco.',
+  'Less than 6 GB free on the drive of the default install folder: choose a folder on another drive at the engine step.':
+    'Menos de 6 GB livres na unidade da pasta de instalação padrão: no passo do motor, escolha uma pasta em outra unidade.',
   'Less than 6 GB of video memory: textures may drop.': 'Menos de 6 GB de memória de vídeo: as texturas podem perder qualidade.',
   'Less than 16 GB of RAM: the game may stutter.': 'Menos de 16 GB de RAM: o jogo pode engasgar.',
 
@@ -187,6 +188,8 @@ export const gtxPtBR: Record<string, string> = {
   'The install folder cannot be the game folder or inside it.':
     'A pasta de instalação não pode ser a pasta do jogo nem ficar dentro dela.',
   'The game folder cannot be inside the install folder.': 'A pasta do jogo não pode ficar dentro da pasta de instalação.',
+  'Not enough free space on this drive: VODKA GTX 10 needs about 6 GB for the engine and its shader cache. Choose a folder on another drive.':
+    'Não há espaço livre suficiente nesta unidade: o VODKA GTX 10 precisa de cerca de 6 GB para o motor e o cache de shaders. Escolha uma pasta em outra unidade.',
   'Windows does not let this folder be written to. Choose a folder of your own, such as C:\\Games\\VODKA-GTX10.':
     'O Windows não deixa gravar nesta pasta. Escolha uma pasta sua, como C:\\Jogos\\VODKA-GTX10.',
   'Starting PowerShell to create the shortcuts': 'Abrindo o PowerShell para criar os atalhos',
@@ -240,13 +243,60 @@ export const gtxPtBRPatterns: readonly [RegExp, string][] = [
   [/^Reading (.+)$/, 'Lendo $1'],
 ]
 
+const HOLE = /\{[^{}]*\}/g
+
+/** A table entry with `{…}` holes, matched against a text whose holes are filled in. */
+interface Template {
+  shape: RegExp
+  holes: string[]
+  translation: string
+}
+
+const templateCache = new WeakMap<Record<string, string>, Template[]>()
+
+// Keys with holes and at least three letters around them, the longest first, so
+// "Reset {0}" is not tried before "Reset tab {0}" and "{0} · {1}" is never a template.
+function templates(table: Record<string, string>): Template[] {
+  let list = templateCache.get(table)
+  if (list) return list
+  const weighed: [number, Template][] = []
+  for (const [key, translation] of Object.entries(table)) {
+    const holes = key.match(HOLE)
+    const literal = key.replace(HOLE, '')
+    if (!holes || (literal.match(/[A-Za-z]/g) ?? []).length < 3) continue
+    const source = key.split(HOLE).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(.+?)')
+    weighed.push([literal.length, { shape: new RegExp(`^${source}$`, 's'), holes, translation }])
+  }
+  list = weighed.sort((a, b) => b[0] - a[0]).map(([, template]) => template)
+  templateCache.set(table, list)
+  return list
+}
+
+// The translation with each hole given the value the same hole had in the text; a value
+// that is itself an entry (an English setting name) is translated too.
+function fill(template: Template, values: string[], table: Record<string, string>): string {
+  const used = template.holes.map(() => false)
+  return template.translation.replace(HOLE, hole => {
+    const index = template.holes.findIndex((name, i) => !used[i] && name === hole)
+    if (index < 0) return hole
+    used[index] = true
+    const value = values[index]
+    return Object.hasOwn(table, value) ? table[value] : value
+  })
+}
+
 function translateOne(text: string, table: Record<string, string>, patterns: readonly [RegExp, string][]): string | null {
   if (Object.hasOwn(table, text)) return table[text]
   for (const [shape, translation] of patterns) {
     if (shape.test(text)) return text.replace(shape, translation)
   }
+  for (const template of templates(table)) {
+    const values = template.shape.exec(text)
+    if (values) return fill(template, values.slice(1), table)
+  }
   return null
 }
+
 
 /**
  * Translates a text by the table, then by the patterns. An error chain ("context: cause", as
@@ -256,7 +306,25 @@ function translateOne(text: string, table: Record<string, string>, patterns: rea
 export function translateText(text: string, table: Record<string, string>, patterns: readonly [RegExp, string][]): string {
   const whole = translateOne(text, table, patterns)
   if (whole !== null) return whole
-  const parts = text.split(': ')
-  if (parts.length < 2) return text
-  return parts.map(part => translateOne(part, table, patterns) ?? part).join(': ')
+  // "Section · 15" and "Reading x: error y": each part on its own, the outer separator first.
+  for (const separator of [' · ', ': ']) {
+    const parts = text.split(separator)
+    if (parts.length > 1) return parts.map(part => translateText(part, table, patterns)).join(separator)
+  }
+  return text
 }
+
+/**
+ * A text as the screen holds it, with the spaces of the markup around it: translated
+ * whole, or else without those spaces, which are put back.
+ */
+export function translateShown(text: string, table: Record<string, string>, patterns: readonly [RegExp, string][]): string {
+  if (!/[A-Za-z]/.test(text)) return text
+  const whole = translateText(text, table, patterns)
+  if (whole !== text) return whole
+  const core = text.trim()
+  if (core === text) return text
+  const start = text.indexOf(core)
+  return text.slice(0, start) + translateText(core, table, patterns) + text.slice(start + core.length)
+}
+

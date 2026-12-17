@@ -30,7 +30,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import { LAUNCHER_LANGUAGES, localizeTree, setLanguage, t, watchTranslations } from './i18n'
 import { runWizard, type WizardEnd } from './wizard'
 import {
   applyThemeToDocument,
@@ -2545,6 +2545,8 @@ function createLogRowElement(line: StoredLogLine): HTMLDivElement {
   const row = document.createElement('div')
   row.className = 'log-row'
   row.dataset.source = line.source
+  // What the game and the engine printed stays as they printed it.
+  row.translate = false
 
   const time = document.createElement('span')
   time.className = 'log-time'
@@ -3935,6 +3937,7 @@ function wireEvents(): void {
       syncShellTranslations()
       renderPane()
       updateChrome()
+      localizeTree(document.body)
       void saveConfig(t('Launcher Language')).catch(() => undefined)
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
@@ -4387,6 +4390,7 @@ async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
   setLanguage(config.language)
+  watchTranslations(document.body)
   applyThemeToDocument(config.theme)
   // First start: the setup wizard owns the window until the game is ready to play.
   let afterWizard: WizardEnd = 'launcher'

@@ -58,7 +58,9 @@ pub fn problems(report: &PcReport) -> Vec<Problem> {
         add(true, "The Microsoft Visual C++ 2015–2022 x64 runtime is missing.");
     }
     if report.free_disk_mb.is_some_and(|free| free < DISK_NEEDED_MB) {
-        add(true, "Not enough free disk space.");
+        // A warning only: the install folder is chosen at the engine step, maybe on
+        // another drive, where check_install_dir enforces the room.
+        add(false, "Less than 6 GB free on the drive of the default install folder: choose a folder on another drive at the engine step.");
     }
     // Zero is "could not be read": no warning on a guess.
     if report.vram_mb > 0 && report.vram_mb < 6000 {
@@ -151,11 +153,19 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_card_no_avx2_and_full_disk_block() {
+    fn a_full_default_drive_only_warns() {
+        // The install folder is chosen two steps later, maybe on another drive.
+        let report = PcReport { free_disk_mb: Some(DISK_NEEDED_MB - 1), ..gtx1080() };
+        let found = problems(&report);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].blocking);
+    }
+
+    #[test]
+    fn unsupported_card_and_no_avx2_block() {
         for report in [
             PcReport { gpu_class: GpuClass::Unsupported, ..gtx1080() },
             PcReport { avx2: false, ..gtx1080() },
-            PcReport { free_disk_mb: Some(DISK_NEEDED_MB - 1), ..gtx1080() },
         ] {
             let found = problems(&report);
             assert_eq!(found.len(), 1, "{report:?}");

@@ -18,7 +18,7 @@ import type {
   UpdateProgress,
   Values,
 } from './types'
-import { STEPS, canAdvance, firstPending, type WizardFacts, type WizardStep } from './wizard-steps'
+import { STEPS, canAdvance, engineInstalled, firstPending, type WizardFacts, type WizardStep } from './wizard-steps'
 
 /** How the wizard ended: the player clicked Play, or asked for the launcher. */
 export type WizardEnd = 'play' | 'launcher'
@@ -108,7 +108,7 @@ export async function runWizard(
     facts: {
       pcBlocking: 0,
       gameOk: false,
-      engineOk: !!cfg.paths.larpExe,
+      engineOk: engineInstalled(cfg),
       requiredRuntimesOk: false,
       shadersDone: !!cfg.wizard.shaders,
       shadersSkipped: cfg.wizard.shadersSkipped,
@@ -254,7 +254,8 @@ export async function runWizard(
   async function chooseInstallDir(): Promise<void> {
     const chosen = await open({ directory: true, title: t('Choose the install folder'), defaultPath: state.installDir || undefined })
     if (typeof chosen === 'string') {
-      state.installDir = chosen
+      // A folder such as D:\Jogos gets a VODKA-GTX10 folder of its own, shown before Install.
+      state.installDir = await invoke<string>('install_target', { dir: chosen })
       render()
     }
   }
@@ -462,27 +463,30 @@ export async function runWizard(
       </div>`
   }
 
-  function shadersView(): string {
+  // The count and the clock of a running build, painted into their own element: they move
+  // every second, and rebuilding the whole step that often swallows clicks on Cancel.
+  function paintShaderProgress(): void {
+    const element = body.querySelector<HTMLElement>('[data-shader-progress]')
     const s = state.shader
-    const running = !!s?.active
-    let progress = ''
-    if (running) {
-      const done = s.done ?? 0
-      const total = s.total ?? 0
-      const percent = total ? Math.round((done / total) * 100) : null
-      const elapsed = state.shaderStarted ? Date.now() - state.shaderStarted : 0
-      // The build's pace is far from even (slow first minutes, then fast), so the estimate
-      // comes from the measured build scaled by this processor's threads, not from the pace.
-      const threads = navigator.hardwareConcurrency || 12
-      const expected = (SHADER_MINUTES_AT_12_THREADS * 60_000 * 12) / threads
-      const eta = expected > elapsed ? expected - elapsed : null
-      progress = `
-        <div class="wizard-progress">
-          <div class="progress-track${percent === null ? ' indeterminate' : ''}"><div class="progress-fill" style="width:${percent ?? 0}%"></div></div>
-          <span>${total ? esc(t('{0} of {1}', done.toLocaleString(), total.toLocaleString())) : esc(t('Starting…'))}
-            · ${esc(t('{0} elapsed', minutes(elapsed)))}${eta === null ? '' : ` · ${esc(t('about {0} left', minutes(eta)))}`}</span>
-        </div>`
-    }
+    if (!element || !s?.active) return
+    const done = s.done ?? 0
+    const total = s.total ?? 0
+    const percent = total ? Math.round((done / total) * 100) : null
+    const elapsed = state.shaderStarted ? Date.now() - state.shaderStarted : 0
+    // The build's pace is far from even (slow first minutes, then fast), so the estimate
+    // comes from the measured build scaled by this processor's threads, not from the pace.
+    const threads = navigator.hardwareConcurrency || 12
+    const expected = (SHADER_MINUTES_AT_12_THREADS * 60_000 * 12) / threads
+    const eta = expected > elapsed ? expected - elapsed : null
+    element.innerHTML = `
+      <div class="progress-track${percent === null ? ' indeterminate' : ''}"><div class="progress-fill" style="width:${percent ?? 0}%"></div></div>
+      <span>${total ? esc(t('{0} of {1}', done.toLocaleString(), total.toLocaleString())) : esc(t('Starting…'))}
+        · ${esc(t('{0} elapsed', minutes(elapsed)))}${eta === null ? '' : ` · ${esc(t('about {0} left', minutes(eta)))}`}</span>`
+  }
+
+  function shadersView(): string {
+    const running = !!state.shader?.active
+    const progress = running ? '<div class="wizard-progress" data-shader-progress></div>' : ''
     const done = state.facts.shadersDone && !running
     return `
       <p class="wizard-lead">${esc(t("The engine translates the game's shaders once, so the first start does not wait for them: about 5 minutes on a 12-thread processor, and the PC is busy meanwhile. The start screen still prepares the graphics for a while after that."))}</p>
@@ -543,6 +547,7 @@ export async function runWizard(
         <span>${esc(t(STEP_LABELS[step]))}</span>
       </li>`).join('')
     body.innerHTML = `<h1>${esc(t(TITLES[state.step]))}</h1>${VIEWS[state.step]()}`
+    paintShaderProgress()
     errorLine.textContent = state.error ? t(state.error) : ''
     const shaderRunning = !!state.shader?.active
     backButton.disabled = current === 0 || state.busy || shaderRunning
@@ -606,12 +611,16 @@ export async function runWizard(
       const wasActive = !!state.shader?.active
       state.shader = payload
       if (wasActive && !payload.active) void shadersEnded(payload)
-      else if (state.step === 'shaders') render()
+      else if (state.step === 'shaders') {
+        // A new count only repaints the progress; the step itself changes when the build starts.
+        if (wasActive) paintShaderProgress()
+        else render()
+      }
     }),
   ])
   // The elapsed time moves even when no new shader is counted.
   const ticker = window.setInterval(() => {
-    if (state.step === 'shaders' && state.shader?.active) render()
+    if (state.step === 'shaders' && state.shader?.active) paintShaderProgress()
   }, 1000)
 
   /* ---------------------------------------------------------------- start */

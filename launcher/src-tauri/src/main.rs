@@ -258,6 +258,13 @@ fn default_install_dir() -> Reply<PathBuf> {
     )
 }
 
+/// The folder the engine goes in when the person picks `dir` (a `VODKA-GTX10` folder of
+/// its own inside a folder that holds other things).
+#[tauri::command]
+fn install_target(dir: PathBuf) -> PathBuf {
+    install::install_target(&dir)
+}
+
 #[tauri::command]
 fn check_install_dir(dir: PathBuf, game_dir: PathBuf) -> Reply<()> {
     reply(install::check_install_dir(&dir, &game_dir))
@@ -278,7 +285,7 @@ async fn install_engine(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(!state.runner.busy(), "Stop the game before installing the engine");
-            updater::install_engine(&app, &install_dir)
+            updater::install_engine(&app, &install_dir, updater::EngineRelease::Latest)
         })())
     })
     .await
@@ -422,7 +429,8 @@ async fn repair(app: AppHandle, state: State<'_, Launcher>, config: Config) -> R
             let install_dir = install_dir_of(&config).context("Choose vodka.exe first")?;
             backup::backup_saves(&config.paths.data_dir, &state.base.join("backups"))
                 .context("Backing up the saves before the repair")?;
-            updater::install_engine(&app, &install_dir)?;
+            // The installed version again, not the latest: a repair is not an update.
+            updater::install_engine(&app, &install_dir, updater::EngineRelease::Running)?;
             let root = process::runtime_dir(&config.paths.larp_exe)?;
             runtimes::repair(&app, &root)
         })())
@@ -566,6 +574,7 @@ fn main() {
             pc_check,
             inspect_game,
             default_install_dir,
+            install_target,
             check_install_dir,
             install_engine,
             finish_install,
