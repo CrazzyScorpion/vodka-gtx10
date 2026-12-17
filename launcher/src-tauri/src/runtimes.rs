@@ -426,13 +426,17 @@ fn install_one(
     commit(&dir, staged)
 }
 
-pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
-    let client = Client::builder()
+fn client() -> Result<Client> {
+    Ok(Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
         .user_agent("LARP Launcher/0.1")
-        .build()?;
+        .build()?)
+}
+
+pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
+    let client = client()?;
     if let Some(id) = id {
         let package = lookup(id)?;
         let current = status(root, package);
@@ -445,6 +449,22 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     for package in PACKAGES {
         let current = status(root, package);
         if current.status == State::Missing
+            && let Err(error) = install_one(app, &client, root, package, &current)
+        {
+            errors.push(format!("{}: {error:#}", package.title));
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
+}
+
+/// Installs again every runtime that is not verified: missing, or with changed files.
+pub fn repair(app: &AppHandle, root: &Path) -> Result<()> {
+    let client = client()?;
+    let mut errors = Vec::new();
+    for package in PACKAGES {
+        let current = status(root, package);
+        if current.status != State::Verified
             && let Err(error) = install_one(app, &client, root, package, &current)
         {
             errors.push(format!("{}: {error:#}", package.title));

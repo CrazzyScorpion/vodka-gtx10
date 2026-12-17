@@ -280,6 +280,13 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+/// `vodka.exe`'s arguments for the shader build: translation only. On a GTX 1080 it takes
+/// about 5 minutes and the game's start screen then builds the pipelines;
+/// `--pipelines` would build them here too, for 2 to 3 hours.
+fn shader_args(game_dir: &Path) -> Vec<std::ffi::OsString> {
+    vec!["prepare-shaders".into(), game_dir.into()]
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -728,10 +735,7 @@ impl Runner {
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .arg("--pipelines");
+                first.args(shader_args(&config.paths.game_dir));
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -1039,6 +1043,12 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaders_are_translated_without_pipelines() {
+        let args = shader_args(Path::new(r"C:\Games\GTA"));
+        assert_eq!(args, ["prepare-shaders", r"C:\Games\GTA"]);
+    }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {

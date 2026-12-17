@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod backup;
 mod config;
 mod game;
 mod gpu;
@@ -9,6 +10,7 @@ mod hardware;
 mod install;
 mod pccheck;
 mod preset;
+mod report;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -339,7 +341,94 @@ async fn install_update(
                 !state.runner.busy(),
                 "Stop VODKA before installing an update"
             );
+            if let Ok(config) = Config::load(&state.base) {
+                backup::backup_saves(&config.paths.data_dir, &state.base.join("backups"))
+                    .context("Backing up the saves before the update")?;
+            }
             updater::install_and_restart(&app, &state.base, &larp_exe)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The driver and engine the shaders are being built for, saved when the build ends.
+#[tauri::command]
+async fn shader_stamp(larp_exe: PathBuf) -> Reply<config::ShaderStamp> {
+    async_runtime::spawn_blocking(move || reply(install::current_stamp(&larp_exe)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Whether the shaders were built for another driver or engine than the ones here now.
+/// `false` when they were never built: the wizard's shader step handles that.
+#[tauri::command]
+async fn shader_stamp_stale(config: Config) -> Reply<bool> {
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let Some(saved) = &config.wizard.shaders else {
+                return Ok(false);
+            };
+            let now = install::current_stamp(&config.paths.larp_exe)?;
+            Ok(install::stamp_is_stale(saved, &now))
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The install folder a config names: the wizard's, else `vodka.exe`'s own folder.
+fn install_dir_of(config: &Config) -> Option<PathBuf> {
+    if !config.wizard.install_dir.as_os_str().is_empty() {
+        return Some(config.wizard.install_dir.clone());
+    }
+    config.paths.larp_exe.parent().map(Path::to_path_buf)
+}
+
+/// Writes the issue report on the Desktop and shows it in Explorer.
+#[tauri::command]
+async fn make_report(app: AppHandle, state: State<'_, Launcher>, config: Config) -> Reply<PathBuf> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let pc = pccheck::pc_report(install_dir_of(&config).as_deref());
+            let desktop = app.path().desktop_dir().context("The Desktop folder could not be located")?;
+            let path = report::write_report(&base, &pc, &desktop)?;
+            let explorer = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .context("The Windows folder could not be located")?
+                .join("explorer.exe");
+            let mut select = std::ffi::OsString::from("/select,");
+            select.push(&path);
+            process::command(explorer)
+                .arg(select)
+                .spawn()
+                .context("Showing the report")?;
+            Ok(path)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Puts the install back as released: backs up the saves, installs the engine again and
+/// any runtime whose files are missing or changed.
+#[tauri::command]
+async fn repair(app: AppHandle, state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(!state.runner.busy(), "Stop the game before repairing");
+            let install_dir = install_dir_of(&config).context("Choose vodka.exe first")?;
+            backup::backup_saves(&config.paths.data_dir, &state.base.join("backups"))
+                .context("Backing up the saves before the repair")?;
+            updater::install_engine(&app, &install_dir)?;
+            let root = process::runtime_dir(&config.paths.larp_exe)?;
+            runtimes::repair(&app, &root)
         })())
     })
     .await
@@ -484,6 +573,10 @@ fn main() {
             install_engine,
             finish_install,
             apply_tested_settings,
+            shader_stamp,
+            shader_stamp_stale,
+            make_report,
+            repair,
             check_path,
             save_config,
             load_settings,

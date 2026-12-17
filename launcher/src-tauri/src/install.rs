@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{config::Config, gtx};
+use crate::{
+    config::{Config, ShaderStamp},
+    gtx,
+};
 
 /// The folder the wizard offers: the running launcher's own when `vodka.exe` is beside it
 /// (the zip was extracted there), else `%LOCALAPPDATA%\VODKA-GTX10`.
@@ -124,10 +127,52 @@ fn shortcut_command(target: &Path) -> Command {
     command
 }
 
+/// The driver and engine the shaders are built for now: the NVIDIA driver version (empty
+/// when it cannot be read) and the SHA-256 of `vodka.exe`.
+pub fn current_stamp(larp_exe: &Path) -> Result<ShaderStamp> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(larp_exe)
+        .with_context(|| format!("Reading {}", larp_exe.display()))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).with_context(|| format!("Reading {}", larp_exe.display()))?;
+    Ok(ShaderStamp {
+        driver: crate::pccheck::driver_version().unwrap_or_default(),
+        engine_sha256: format!("{:x}", hash.finalize()),
+    })
+}
+
+/// Whether shaders built for `saved` need building again on `now`: a new driver or a
+/// new engine.
+pub fn stamp_is_stale(saved: &ShaderStamp, now: &ShaderStamp) -> bool {
+    saved != now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn stamp(driver: &str) -> ShaderStamp {
+        ShaderStamp { driver: driver.into(), engine_sha256: "ab".repeat(32) }
+    }
+
+    #[test]
+    fn a_new_driver_makes_the_shaders_stale() {
+        assert!(stamp_is_stale(&stamp("581.57"), &stamp("591.44")));
+        assert!(!stamp_is_stale(&stamp("581.57"), &stamp("581.57")));
+    }
+
+    #[test]
+    fn the_stamp_hashes_the_engine() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("vodka.exe");
+        fs::write(&exe, b"abc").unwrap();
+        let stamp = current_stamp(&exe).unwrap();
+        assert_eq!(
+            stamp.engine_sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn accented_folder_with_spaces_is_accepted() {

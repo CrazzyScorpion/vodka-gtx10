@@ -79,7 +79,7 @@ pub fn pc_report(install_dir: Option<&Path>) -> PcReport {
         gpu_class: gpu.as_deref().map_or(GpuClass::Unsupported, crate::gpu::classify),
         gpu,
         vram_mb: (facts.vram_gb * 1024.0).round() as u64,
-        driver: facts.nvidia_driver.map(|(major, minor)| format!("{major}.{minor:02}")),
+        driver: facts.nvidia_driver.map(driver_text),
         ram_mb: (facts.ram_gb * 1024.0).round() as u64,
         avx2: std::arch::is_x86_feature_detected!("avx2"),
         vcredist: vcredist_installed(),
@@ -88,6 +88,16 @@ pub fn pc_report(install_dir: Option<&Path>) -> PcReport {
             .map(|gb| (gb * 1024.0) as u64),
         multi_gpu: facts.adapters > 1,
     }
+}
+
+/// NVIDIA's own spelling of a driver version, such as `581.57`.
+fn driver_text((major, minor): (u32, u32)) -> String {
+    format!("{major}.{minor:02}")
+}
+
+/// The NVIDIA driver's version, when an NVIDIA card is present.
+pub fn driver_version() -> Option<String> {
+    crate::pcsetup::facts().nvidia_driver.map(driver_text)
 }
 
 /// The Visual C++ 2015–2022 x64 runtime's DLLs in System32 (this launcher is 64-bit).
