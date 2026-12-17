@@ -1,5 +1,11 @@
 # Changelog
 
+## GTX 10 launcher, 0.5.5-gtx10.4 — 2026-12-17
+
+- **Importing saves from other ports**: PC Setup → "Coming from another port?" looked only in folders named like LarpCity, so saves of CNF, Darner, Victory and VODKA's own launcher (`%APPDATA%\app.skuza.vodka`) never showed. It now checks the `data` folder of every folder in `%LOCALAPPDATA%` and `%APPDATA%`, newest first. Close the game before importing; the current saves are backed up first.
+- **Picture**: a new install starts with HDR, the vignette and the darkened screen edges off (an existing install keeps its own settings; F10 in the game changes them). If square blocks show at the screen edges, turn "dark edges" back on.
+- **Console**: lines are marked by the engine's level (INFO, WARN, ERR) instead of marking every engine line as an error.
+
 ## GTX 10 launcher, 0.5.5-gtx10.3 — 2026-12-17
 
 - **Play works after a fresh install**: 0.5.5-gtx10.2 pointed the key bindings at `bindings.ini` in the install folder but never created that file, so Play stopped with "Select an existing .ini file". Play now creates it with the default keys. Players on 0.5.5-gtx10.2: open the launcher and accept the update, or download `VODKA-GTX10.exe` again and open it.
