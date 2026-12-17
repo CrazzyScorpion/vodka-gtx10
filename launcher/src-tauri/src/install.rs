@@ -103,6 +103,18 @@ pub fn existing_install(cfg: &Config) -> Option<PathBuf> {
     (!same).then_some(target)
 }
 
+/// The launcher in `install_dir`, copied there from `running` when the release had none
+/// (an engine zip without `VODKA-GTX10.exe`): the installed config is only read by a
+/// launcher that starts from the install folder.
+pub fn ensure_launcher(install_dir: &Path, running: &Path) -> Result<PathBuf> {
+    let target = install_dir.join(gtx::LAUNCHER_EXE);
+    if !target.is_file() {
+        fs::copy(running, &target)
+            .with_context(|| format!("Copying the launcher to {}", target.display()))?;
+    }
+    Ok(target)
+}
+
 /// Desktop and Start menu shortcuts to `target`. The path reaches PowerShell in the
 /// environment, never inside the script's text, so no character in it needs quoting.
 pub fn create_shortcuts(target: &Path) -> Result<()> {
@@ -154,6 +166,31 @@ mod tests {
 
     fn stamp(driver: &str) -> ShaderStamp {
         ShaderStamp { driver: driver.into(), engine_sha256: "ab".repeat(32) }
+    }
+
+    #[test]
+    fn a_missing_launcher_is_copied_into_the_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let running = temp.path().join("Downloads").join("VODKA-GTX10.exe");
+        fs::create_dir_all(running.parent().unwrap()).unwrap();
+        fs::write(&running, b"launcher").unwrap();
+        let install = temp.path().join("install");
+        fs::create_dir_all(&install).unwrap();
+        let target = ensure_launcher(&install, &running).unwrap();
+        assert_eq!(target, install.join(gtx::LAUNCHER_EXE));
+        assert_eq!(fs::read(&target).unwrap(), b"launcher");
+    }
+
+    #[test]
+    fn an_installed_launcher_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let running = temp.path().join("old.exe");
+        fs::write(&running, b"old").unwrap();
+        let install = temp.path().join("install");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join(gtx::LAUNCHER_EXE), b"new").unwrap();
+        let target = ensure_launcher(&install, &running).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 
     #[test]

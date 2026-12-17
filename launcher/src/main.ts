@@ -31,6 +31,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import { runWizard, type WizardEnd } from './wizard'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -4431,10 +4432,17 @@ function mountShell(): void {
 }
 
 async function main(): Promise<void> {
-  mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
   setLanguage(config.language)
+  applyThemeToDocument(config.theme)
+  // First start: the setup wizard owns the window until the game is ready to play.
+  let afterWizard: WizardEnd = 'launcher'
+  const wizardRan = !config.wizard.done
+  if (wizardRan) {
+    afterWizard = await runWizard(app, config, c => invoke<void>('save_config', { config: c }))
+  }
+  mountShell()
   syncShellTranslations()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
@@ -4502,7 +4510,8 @@ async function main(): Promise<void> {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }
 
-  void refreshReady()
+  const readyChecked = refreshReady()
+  if (afterWizard === 'play') void readyChecked.then(() => launchProcess('play'))
   void refreshSettings()
   void refreshBindings()
   if (config.paths.larpExe) {
@@ -4521,7 +4530,8 @@ async function main(): Promise<void> {
   } catch {
     // No storage: skip the first-run jump.
   }
-  if (!setupSeen) selectTab('Setup')
+  // The wizard already checked this PC: no jump to PC Setup after it.
+  if (!setupSeen && !wizardRan) selectTab('Setup')
   else void refreshSetup()
 
   void invoke<Hardware>('hardware_info')

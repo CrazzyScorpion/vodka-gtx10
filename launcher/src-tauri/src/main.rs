@@ -306,12 +306,8 @@ fn finish_install(
             here.language = language.clone();
             let _ = here.save(&state.base);
         }
-        let installed = install_dir.join(gtx::LAUNCHER_EXE);
-        let target = if installed.is_file() {
-            installed
-        } else {
-            std::env::current_exe().context("Locating the launcher")?
-        };
+        let running = std::env::current_exe().context("Locating the launcher")?;
+        let target = install::ensure_launcher(&install_dir, &running)?;
         if let Err(error) = install::create_shortcuts(&target) {
             eprintln!("shortcuts: {error:#}");
         }

@@ -74,6 +74,52 @@ export interface Config {
   launch: LaunchOptions
   theme: Theme
   language: Language
+  wizard: Wizard
+}
+
+/** The setup wizard's progress, as `config.rs` keeps it in launcher-config.json. */
+export interface Wizard {
+  step: 'pc' | 'game' | 'engine' | 'components' | 'settings' | 'shaders' | 'play'
+  done: boolean
+  installDir: string
+  shaders: ShaderStamp | null
+  shadersSkipped: boolean
+}
+
+export interface ShaderStamp {
+  driver: string
+  engineSha256: string
+}
+
+export type GpuClass = 'pascal' | 'gtx16' | 'rtx' | 'unsupported'
+
+export interface PcReport {
+  gpu: string | null
+  gpuClass: GpuClass
+  vramMb: number
+  driver: string | null
+  ramMb: number
+  avx2: boolean
+  vcredist: boolean
+  freeDiskMb: number | null
+  multiGpu: boolean
+}
+
+/** `text` is the English source the UI translates. */
+export interface Problem {
+  blocking: boolean
+  text: string
+}
+
+export interface PcCheck {
+  report: PcReport
+  problems: Problem[]
+}
+
+export interface GameInfo {
+  dir: string
+  exe: string
+  titleId: string | null
 }
 
 export interface Definition {
@@ -143,6 +189,7 @@ export interface StoredLogLine extends LogLine {
 
 export interface Package {
   id: string
+  required: boolean
   title: string
   detail: string
   folder: string
