@@ -14,42 +14,18 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::{config::Config, gtx, process};
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = gtx::REPO;
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-    Mirror,
+fn latest_api() -> String {
+    format!("https://api.github.com/repos/{REPO}/releases/latest")
 }
 
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
-    }
-
-    fn latest_api(self) -> String {
-        match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
-        }
-    }
-
-    fn latest_page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
-        }
-    }
+fn latest_page() -> String {
+    format!("https://github.com/{REPO}/releases/latest")
 }
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+pub const ASSET_NAME: &str = gtx::ENGINE_ZIP;
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -68,7 +44,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Where this came from: "GitHub", or "local" for `VODKA_GTX10_LOCAL_RELEASE`.
     pub source: String,
 }
 
@@ -118,8 +94,34 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => cmp_prerelease(&self.pre, &other.pre),
             })
+    }
+}
+
+/// SemVer pre-release precedence: identifiers compared one by one, numeric ones as
+/// numbers (so `gtx10.10` follows `gtx10.2`), numeric before alphanumeric, and a
+/// shorter list first when all of it is equal.
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
     }
 }
 
@@ -196,7 +198,6 @@ fn allowed_update_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
-            | "git.gtahub.st"
     )
 }
 
@@ -230,26 +231,14 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
+/// The latest release of the GTX 10 fork on GitHub.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
-    }
-}
-
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    let url = source.latest_api();
     let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    }
-    let name = source.name();
+    let request = client
+        .get(latest_api())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    let name = "GitHub";
     let response = request
         .send()
         .with_context(|| format!("Checking {name} for VODKA updates"))?;
@@ -288,7 +277,7 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
             release.name
         },
         release_url: if release.html_url.is_empty() {
-            source.latest_page()
+            latest_page()
         } else {
             release.html_url
         },
@@ -312,8 +301,11 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
     );
 }
 
+/// What a download reports: stage, message, bytes so far, total bytes when known.
+type Progress<'a> = &'a mut dyn FnMut(&str, &str, u64, Option<u64>);
+
 fn download_verified_zip(
-    app: &AppHandle,
+    progress: Progress<'_>,
     client: &Client,
     info: &UpdateInfo,
     dir: &Path,
@@ -321,7 +313,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .with_context(|| format!("The release has no {ASSET_NAME}"))?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -336,10 +328,9 @@ fn download_verified_zip(
         "Refusing checksums from an unknown host"
     );
 
-    emit_progress(
-        app,
+    progress(
         "checking",
-        format!("Fetching checksums for v{}…", info.latest_version),
+        &format!("Fetching checksums for v{}…", info.latest_version),
         0,
         info.asset_size,
     );
@@ -356,17 +347,16 @@ fn download_verified_zip(
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
-    emit_progress(
-        app,
+    progress(
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        &format!("Downloading VODKA v{}…", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading vodka-win64.zip")?;
+        .with_context(|| format!("Downloading {ASSET_NAME}"))?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -400,10 +390,9 @@ fn download_verified_zip(
         temp.write_all(&buffer[..n])
             .context("Writing update archive")?;
         if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
+            progress(
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                &format!("Downloading VODKA v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -413,13 +402,7 @@ fn download_verified_zip(
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
 
-    emit_progress(
-        app,
-        "verifying",
-        "Verifying SHA-256 checksum…",
-        downloaded,
-        total,
-    );
+    progress("verifying", "Verifying SHA-256 checksum…", downloaded, total);
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(&expected_hash),
@@ -448,12 +431,10 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let mut iter = clean.components();
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
+    let readme = first.starts_with("README.") && first.ends_with(".md");
     match (first, second) {
-        (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
-            None,
-        ) => Some(clean),
+        ("vodka.exe" | "LICENSE" | "CHANGELOG.md" | "start-gtx10.cmd", None) => Some(clean),
+        (name, None) if name == gtx::LAUNCHER_EXE || readme => Some(clean),
         ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
         _ => None,
     }
@@ -527,7 +508,7 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 }
 
 /// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns any new `vodka-launcher.exe` bytes separately so the caller can perform
+/// Returns any new launcher (`VODKA-GTX10.exe`) bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `vodka.exe`) succeeds.
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
@@ -559,7 +540,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             "Archive member {} exceeded size limit",
             rel.display()
         );
-        if rel == Path::new("vodka-launcher.exe") {
+        if rel == Path::new(gtx::LAUNCHER_EXE) {
             launcher_bytes = Some(bytes);
         } else {
             if rel == Path::new("vodka.exe") {
@@ -607,6 +588,91 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     Ok((launcher_bytes, installed_vodka_exe))
 }
 
+/// Where `install_engine` takes the engine from.
+pub enum ReleaseSource {
+    GitHub(UpdateInfo),
+    LocalDir(PathBuf),
+}
+
+/// Installs the engine from `source` into `install_dir`: the archive is checked against
+/// `SHA256SUMS.txt` before anything is written, then its files are written, the launcher
+/// (`VODKA-GTX10.exe`) included unless it is the one running. Saves, cache and runtimes are
+/// never touched.
+fn install_engine_from(
+    source: &ReleaseSource,
+    install_dir: &Path,
+    mut progress: impl FnMut(&str, &str, u64, Option<u64>),
+) -> Result<UpdateInfo> {
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("Creating {}", install_dir.display()))?;
+    let (info, archive) = match source {
+        ReleaseSource::GitHub(info) => {
+            let client = http_client(Duration::from_secs(300))?;
+            let temp = download_verified_zip(&mut progress, &client, info, install_dir)?;
+            let file = temp.reopen().context("Reopening the downloaded engine archive")?;
+            (info.clone(), file)
+        }
+        ReleaseSource::LocalDir(dir) => {
+            let zip = dir.join(ASSET_NAME);
+            let sums = fs::read_to_string(dir.join(CHECKSUMS_NAME))
+                .with_context(|| format!("Reading {CHECKSUMS_NAME} in {}", dir.display()))?;
+            let expected = parse_checksum(&sums, ASSET_NAME).with_context(|| {
+                format!("{CHECKSUMS_NAME} has no SHA-256 entry for {ASSET_NAME}")
+            })?;
+            progress("verifying", "Verifying SHA-256 checksum…", 0, None);
+            let mut file =
+                File::open(&zip).with_context(|| format!("Opening {}", zip.display()))?;
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file, &mut hasher)
+                .with_context(|| format!("Reading {}", zip.display()))?;
+            let actual = format!("{:x}", hasher.finalize());
+            ensure!(
+                actual.eq_ignore_ascii_case(&expected),
+                "SHA-256 mismatch for {ASSET_NAME}: expected {expected}, got {actual}"
+            );
+            file.seek(SeekFrom::Start(0))?;
+            let info = UpdateInfo {
+                current_version: CURRENT_VERSION.to_owned(),
+                latest_version: CURRENT_VERSION.to_owned(),
+                update_available: false,
+                release_name: "Local release".to_owned(),
+                release_url: dir.display().to_string(),
+                notes: String::new(),
+                asset_url: None,
+                asset_size: None,
+                checksums_url: None,
+                source: "local".to_owned(),
+            };
+            (info, file)
+        }
+    };
+    progress("installing", "Installing the engine…", 0, None);
+    let (launcher_bytes, _) = apply_archive(archive, install_dir)?;
+    if let Some(bytes) = launcher_bytes {
+        let target = install_dir.join(gtx::LAUNCHER_EXE);
+        let running = std::env::current_exe()
+            .and_then(|exe| exe.canonicalize())
+            .ok()
+            .is_some_and(|exe| target.canonicalize().is_ok_and(|t| t == exe));
+        if !running {
+            write_atomic_file(&target, &bytes)?;
+        }
+    }
+    Ok(info)
+}
+
+/// Installs (or repairs) the engine in `install_dir` from the latest release, or from the
+/// folder `VODKA_GTX10_LOCAL_RELEASE` names. Accepts the version already installed.
+pub fn install_engine(app: &AppHandle, install_dir: &Path) -> Result<UpdateInfo> {
+    let source = match std::env::var_os(gtx::LOCAL_RELEASE_ENV).filter(|v| !v.is_empty()) {
+        Some(dir) => ReleaseSource::LocalDir(PathBuf::from(dir)),
+        None => ReleaseSource::GitHub(check()?),
+    };
+    install_engine_from(&source, install_dir, |stage, message, bytes, total| {
+        emit_progress(app, stage, message, bytes, total)
+    })
+}
+
 /// Download, SHA-256 verify, extract, self-replace, and relaunch VODKA from the latest GitHub Release.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
@@ -629,23 +695,10 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = match download_verified_zip(app, &client, &info, &install_dir) {
-        Ok(temp) => temp,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = check_source(Source::Mirror).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            download_verified_zip(app, &client, &mirror, &install_dir)?
-        }
-        Err(error) => return Err(error),
+    let mut progress = |stage: &str, message: &str, bytes: u64, total: Option<u64>| {
+        emit_progress(app, stage, message, bytes, total)
     };
+    let temp = download_verified_zip(&mut progress, &client, &info, &install_dir)?;
 
     emit_progress(
         app,
@@ -675,7 +728,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {
         self_replace_executable(&current_exe, &new_launcher)?;
-        let canonical_launcher = install_dir.join("vodka-launcher.exe");
+        let canonical_launcher = install_dir.join(gtx::LAUNCHER_EXE);
         if canonical_launcher != current_exe {
             let _ = write_atomic_file(&canonical_launcher, &new_launcher);
             relaunch_target = canonical_launcher;
@@ -715,13 +768,95 @@ mod tests {
     }
 
     #[test]
+    fn gtx_suffix_compares_numerically() {
+        assert!(is_newer("0.5.5-gtx10.2", "v0.5.5-gtx10.10"));
+        assert!(!is_newer("0.5.5-gtx10.2", "v0.5.5-gtx10.2"));
+        assert!(!is_newer("0.5.5-gtx10.2", "v0.5.5-gtx10.1"));
+        assert!(is_newer("0.5.5-gtx10.9", "v0.5.6-gtx10.1"));
+    }
+
+    #[test]
+    fn gtx_release_entries_are_allowed() {
+        for ok in [
+            "VODKA-GTX10.exe",
+            "README.pt-BR.md",
+            "start-gtx10.cmd",
+            "shader-replace/no-rt/0123456789abcdef.compute.dxil",
+            "scripts/start-gtx10.ps1",
+        ] {
+            assert!(allowed_release_entry(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "data/7952987A/settings.ini",
+            "cache/x",
+            "D3D12/D3D12Core.dll",
+            "../x.exe",
+            "launcher-config.json",
+        ] {
+            assert!(allowed_release_entry(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// A release folder as `VODKA_GTX10_LOCAL_RELEASE` names it: the engine zip and its
+    /// `SHA256SUMS.txt`, whose line for the zip carries `hash` (the real one when `None`).
+    fn local_release(dir: &Path, hash: Option<&str>) {
+        let zip_path = dir.join(crate::gtx::ENGINE_ZIP);
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            for (name, bytes) in [
+                ("vodka.exe", b"engine".as_slice()),
+                ("VODKA-GTX10.exe", b"launcher".as_slice()),
+                ("shader-replace/no-rt/a.dxil", b"dxil".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let real = hash_file(&zip_path);
+        let line = format!("{}  {}\n", hash.unwrap_or(&real), crate::gtx::ENGINE_ZIP);
+        fs::write(dir.join(CHECKSUMS_NAME), line).unwrap();
+    }
+
+    fn hash_file(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+    }
+
+    #[test]
+    fn local_release_installs_engine_and_launcher() {
+        let release = tempfile::tempdir().unwrap();
+        local_release(release.path(), None);
+        let install = tempfile::tempdir().unwrap();
+        let source = ReleaseSource::LocalDir(release.path().to_owned());
+        install_engine_from(&source, install.path(), |_, _, _, _| {}).unwrap();
+        assert_eq!(fs::read(install.path().join("vodka.exe")).unwrap(), b"engine");
+        assert_eq!(fs::read(install.path().join("VODKA-GTX10.exe")).unwrap(), b"launcher");
+        assert_eq!(
+            fs::read(install.path().join("shader-replace/no-rt/a.dxil")).unwrap(),
+            b"dxil"
+        );
+    }
+
+    #[test]
+    fn wrong_checksum_writes_nothing() {
+        let release = tempfile::tempdir().unwrap();
+        local_release(release.path(), Some(&"0".repeat(64)));
+        let install = tempfile::tempdir().unwrap();
+        let source = ReleaseSource::LocalDir(release.path().to_owned());
+        let error = install_engine_from(&source, install.path(), |_, _, _, _| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("SHA-256"), "{error:#}");
+        assert!(!install.path().join("vodka.exe").exists());
+    }
+
+    #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  vodka-gtx10-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/vodka-gtx10-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  vodka-gtx10-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
@@ -739,7 +874,7 @@ mod tests {
             let opts = SimpleFileOptions::default();
             zw.start_file("vodka.exe", opts).unwrap();
             zw.write_all(b"NEW-VODKA-CORE").unwrap();
-            zw.start_file("vodka-launcher.exe", opts).unwrap();
+            zw.start_file("VODKA-GTX10.exe", opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -769,27 +904,16 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/CrazzyScorpion/vodka-gtx10/releases/download/v0.5.5-gtx10.2/vodka-gtx10-win64.zip"
         ));
         assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
+            "https://objects.githubusercontent.com/abc/vodka-gtx10-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
+        assert!(!allowed_update_url("http://github.com/CrazzyScorpion/vodka-gtx10"));
+        assert!(!allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
-    }
-
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
-    #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+        assert!(!allowed_update_url("https://evil.example.com/vodka-gtx10-win64.zip"));
     }
 }
