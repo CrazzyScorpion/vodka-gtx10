@@ -3414,12 +3414,12 @@ function renderSaves(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity saves…' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
+    : `<div class="empty-state">${saveSources === null ? 'Looking for saves of other ports…' : 'No saves of other ports found automatically. Pick that port\'s folder (the one with its .exe or its data folder).'}</div>`
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
-          <span class="card-title">Coming from LarpCity?</span>
+          <span class="card-title">Coming from another port?</span>
         </div>
         <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current VODKA saves are backed up first, never deleted.</span></div>
       </div>
@@ -3427,7 +3427,7 @@ function renderSaves(): string {
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
       </div>
     </section>
-    <section class="card" aria-label="LarpCity saves">${rows}</section>`
+    <section class="card" aria-label="Saves of other ports">${rows}</section>`
 }
 
 function renderSetup(): string {
@@ -3647,7 +3647,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await applyAllSetupFixes()
       break
     case 'saves-browse': {
-      const chosen = await open({ title: 'Select your LarpCity folder', directory: true, multiple: false })
+      const chosen = await open({ title: 'Select the folder of the other port', directory: true, multiple: false })
       if (typeof chosen === 'string') {
         savesExtra = chosen
         await refreshSetup()

@@ -2,6 +2,12 @@ import type { Language } from '../types'
 
 // Supplemental Simplified Chinese entries for v0.5.5 controls (on top of @megumiss's zh-CN.ts)
 export const zhCNExtra: Record<string, string> = {
+  'Coming from another port?': '从其他移植版迁移？',
+  'Looking for saves of other ports…': '正在查找其他移植版的存档…',
+  "No saves of other ports found automatically. Pick that port's folder (the one with its .exe or its data folder).":
+    '未自动找到其他移植版的存档。请选择该移植版的文件夹（包含其 .exe 或 data 目录）。',
+  'Saves of other ports': '其他移植版的存档',
+  'Select the folder of the other port': '选择其他移植版的文件夹',
   'Game Language': '游戏语言',
   'Overrides the in-game text and subtitle language (LARP_GAME_LANGUAGE). Leave on System Default to match Windows.': '覆盖游戏内文本与字幕语言（LARP_GAME_LANGUAGE）。选择“系统默认”以跟随 Windows 区域设置。',
   'System Default': '系统默认',

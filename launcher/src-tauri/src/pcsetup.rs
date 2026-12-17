@@ -796,21 +796,36 @@ fn story_slots(saves: &Path) -> (usize, u64) {
     (slots, newest)
 }
 
-/// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
-/// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). VODKA's own `current` is left out.
+/// The other ports' data folders: the `data` folder of every folder in
+/// `%LOCALAPPDATA%` and `%APPDATA%` (LarpCity's `larp`, VODKA's `app.skuza.vodka`,
+/// CNF, Darner, Victory and the rest keep it there), the folders LarpCity's
+/// launchers keep beside `larp.exe` (two levels down), and `extra` (a folder the
+/// user picked). VODKA's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    find_saves_in(local.as_deref(), current, extra)
+    let roots: Vec<PathBuf> = ["LOCALAPPDATA", "APPDATA"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect();
+    find_saves_in(&roots, current, extra)
 }
 
-/// `find_saves` with `%LOCALAPPDATA%` given, so tests do not read this PC's.
-fn find_saves_in(local: Option<&Path>, current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
+/// What a port's folder is called in the list.
+fn port_label(folder: &str) -> String {
+    match folder.to_ascii_lowercase().as_str() {
+        "larp" => "LarpCity (AppData)".into(),
+        "app.skuza.vodka" => "VODKA".into(),
+        _ => folder.into(),
+    }
+}
+
+/// `find_saves` with the folders to look in given, so tests do not read this PC's.
+fn find_saves_in(roots: &[PathBuf], current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(local) = local {
-        candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
-        for entry in fs::read_dir(local).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+    for root in roots {
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            candidates.push((entry.path().join("data"), port_label(&folder)));
+            let name = folder.to_ascii_lowercase();
             if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
                 continue;
             }
@@ -955,6 +970,41 @@ mod tests {
         assert_eq!(nvidia_version((32u64 << 48) | (16 << 16) | 2147), (621, 47));
     }
 
+    /// A `data` folder with one story slot at `data`.
+    fn story_save(data: &Path) {
+        let slot = data.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0015~x").join("v1");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("0"), b"save").unwrap();
+    }
+
+    #[test]
+    fn saves_of_every_other_port_are_found() {
+        // As on a PC that played on several ports: each keeps `data` in its own folder,
+        // whatever the folder is called.
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("Local");
+        for port in ["larp", "CNF-Vodka", "CNF-Larp-Upstream", "darner", "victory"] {
+            story_save(&local.join(port).join("data"));
+        }
+        story_save(&local.join("LarpCity Launcher").join("v1").join("data"));
+        let current = local.join("VODKA-GTX10").join("data");
+        story_save(&current);
+        fs::create_dir_all(local.join("Unrelated").join("data")).unwrap();
+
+        // VODKA's own launcher keeps its data in %APPDATA%.
+        let roaming = temp.path().join("Roaming");
+        story_save(&roaming.join("app.skuza.vodka").join("data"));
+
+        let found = find_saves_in(&[local, roaming], &current, None);
+
+        let mut labels: Vec<_> = found.iter().map(|f| f.label.as_str()).collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            ["CNF-Larp-Upstream", "CNF-Vodka", "LarpCity (AppData)", "LarpCity Launcher", "VODKA", "darner", "victory"]
+        );
+    }
+
     #[test]
     fn saves_import_keeps_a_backup() {
         let temp = tempfile::tempdir().unwrap();
@@ -967,7 +1017,7 @@ mod tests {
         fs::create_dir_all(&own).unwrap();
 
         // No %LOCALAPPDATA%: a PC with LarpCity saves of its own would add a second source.
-        let found = find_saves_in(None, &vodka, Some(&larp));
+        let found = find_saves_in(&[], &vodka, Some(&larp));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 

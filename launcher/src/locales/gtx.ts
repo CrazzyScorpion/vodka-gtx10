@@ -72,8 +72,8 @@ export const gtxPtBR: Record<string, string> = {
 
   // Picture settings
   'Writing the settings…': 'Gravando os ajustes…',
-  'The settings tested on a GTX 1080 were written: XeSS in quality mode, 2× frame generation, 60 FPS, textures one level down, low shadows and reflections. F10 in the game changes them.':
-    'Os ajustes testados em uma GTX 1080 foram gravados: XeSS no modo qualidade, geração de quadros 2×, 60 FPS, texturas um nível abaixo, sombras e reflexos no baixo. O F10 dentro do jogo muda esses ajustes.',
+  'The settings tested on a GTX 1080 were written: XeSS in quality mode, 2× frame generation, 60 FPS, textures one level down, low shadows and reflections, no HDR, vignette or dark screen edges. F10 in the game changes them.':
+    'Os ajustes testados em uma GTX 1080 foram gravados: XeSS no modo qualidade, geração de quadros 2×, 60 FPS, texturas um nível abaixo, sombras e reflexos no baixo, sem HDR, vinheta nem bordas escuras. O F10 dentro do jogo muda esses ajustes.',
   'This game already had its settings.ini: it was kept as it is. Change the main ones here, or with F10 in the game.':
     'Este jogo já tinha o próprio settings.ini, que foi mantido como estava. Mude os ajustes principais aqui ou com o F10 dentro do jogo.',
   Resolution: 'Resolução',
@@ -146,6 +146,12 @@ export const gtxPtBR: Record<string, string> = {
   'Report a problem': 'Relatar problema',
   'GitHub issues': 'Issues no GitHub',
   'Based on VODKA by skuza': 'Baseado no VODKA, de skuza',
+  'Coming from another port?': 'Vindo de outro port?',
+  'Looking for saves of other ports…': 'Procurando saves de outros ports…',
+  "No saves of other ports found automatically. Pick that port's folder (the one with its .exe or its data folder).":
+    'Nenhum save de outro port foi encontrado automaticamente. Escolha a pasta desse port (a que tem o .exe dele ou a pasta data).',
+  'Saves of other ports': 'Saves de outros ports',
+  'Select the folder of the other port': 'Selecione a pasta do outro port',
 
   // Upscaling tab descriptions
   'Render at a lower internal resolution and reconstruct cleanly with XeSS or FSR.':

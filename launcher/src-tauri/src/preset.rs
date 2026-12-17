@@ -23,6 +23,9 @@ frame_generation = 2x
 frame_generator = fsr
 texture_detail = 1 level down
 hdr = off
+; The player's choice: no darkened corners and no darkened screen edges.
+vignette = off
+dark_edges = off
 
 [untested]
 global_illumination_quality = medium
@@ -68,6 +71,16 @@ mod tests {
         assert!(text.contains("upscaler_mode = quality\r\n"), "{text}");
         assert!(text.contains("frame_generation = 2x\r\n"), "{text}");
         assert!(!text.contains("upscaler = fsr"), "{text}");
+    }
+
+    #[test]
+    fn the_picture_starts_without_hdr_vignette_or_dark_edges() {
+        let data = tempfile::tempdir().unwrap();
+        write_tested_settings(data.path()).unwrap();
+        let values = crate::settings::load(data.path()).unwrap();
+        for key in ["hdr", "vignette", "dark_edges"] {
+            assert_eq!(values.get(key).map(String::as_str), Some("off"), "{key}");
+        }
     }
 
     #[test]

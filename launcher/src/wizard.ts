@@ -467,7 +467,7 @@ export async function runWizard(
     if (state.settingsWritten === null) return `<p class="wizard-lead">${esc(t('Writing the settings…'))}</p>`
     const s = state.settings
     const lead = state.settingsWritten
-      ? t('The settings tested on a GTX 1080 were written: XeSS in quality mode, 2× frame generation, 60 FPS, textures one level down, low shadows and reflections. F10 in the game changes them.')
+      ? t('The settings tested on a GTX 1080 were written: XeSS in quality mode, 2× frame generation, 60 FPS, textures one level down, low shadows and reflections, no HDR, vignette or dark screen edges. F10 in the game changes them.')
       : t('This game already had its settings.ini: it was kept as it is. Change the main ones here, or with F10 in the game.')
     const resolution = cfg.launch.resolution === 'default' ? '1920x1080' : cfg.launch.resolution
     return `
