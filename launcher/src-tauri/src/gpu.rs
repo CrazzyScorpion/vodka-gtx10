@@ -13,10 +13,16 @@ pub enum GpuClass {
     Rtx,
     /// GTX 900 and older, AMD, Intel, anything else.
     Unsupported,
+    /// Windows' own display driver ("Microsoft Basic Display Adapter"), or no adapter
+    /// read at all: the card's driver is missing, so its model is unknown.
+    NoDriver,
 }
 
 pub fn classify(name: &str) -> GpuClass {
     let name = name.to_ascii_lowercase();
+    if name.starts_with("microsoft basic") {
+        return GpuClass::NoDriver;
+    }
     if name.contains("rtx") {
         return GpuClass::Rtx;
     }

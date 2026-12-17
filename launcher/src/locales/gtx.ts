@@ -105,6 +105,7 @@ export const gtxPtBR: Record<string, string> = {
   'Console profile': 'Perfil do console',
   Picture: 'Imagem',
   'frame generation {0}': 'geração de quadros {0}',
+  'frame generation off': 'geração de quadros desligada',
   Built: 'Compilados',
   'Skipped: the first start takes about 20 minutes': 'Pulados: a primeira abertura leva cerca de 20 minutos',
   'Everything is in place. The launcher also made a "VODKA GTX 10" shortcut on the Desktop and in the Start menu.':
@@ -117,8 +118,8 @@ export const gtxPtBR: Record<string, string> = {
   Stop: 'Parar',
   'Size of the game window.': 'Tamanho da janela do jogo.',
   'Draws at a lower resolution and upscales the picture.': 'Desenha em resolução menor e amplia a imagem.',
-  'The NVIDIA driver or the engine changed since the shaders were built: the next start builds them again. Building them now is faster.':
-    'O driver da NVIDIA ou o motor mudou desde que os shaders foram compilados: a próxima abertura vai compilá-los de novo. Compilar agora é mais rápido.',
+  'The engine changed since the shaders were built: the next start builds them again. Building them now is faster.':
+    'O motor mudou desde que os shaders foram compilados: a próxima abertura vai compilá-los de novo. Compilar agora é mais rápido.',
   'Build now': 'Compilar agora',
   Maintenance: 'Manutenção',
   'Repairing…': 'Reparando…',
@@ -164,6 +165,8 @@ export const gtxPtBR: Record<string, string> = {
   'RTX cards run better on the official VODKA.': 'Placas RTX rodam melhor no VODKA oficial.',
   'This graphics card is not supported. VODKA GTX 10 needs an NVIDIA GeForce GTX 10 card.':
     'Esta placa de vídeo não é compatível. O VODKA GTX 10 precisa de uma placa NVIDIA GeForce GTX 10.',
+  'Windows has no graphics driver for this card: install the NVIDIA GeForce driver, restart, then check again.':
+    'O Windows está sem driver de vídeo para esta placa: instale o driver NVIDIA GeForce, reinicie e verifique de novo.',
   'This processor has no AVX2, which vodka.exe needs.': 'Este processador não tem AVX2, que o vodka.exe exige.',
   'The Microsoft Visual C++ 2015–2022 x64 runtime is missing.': 'Falta o runtime x64 do Microsoft Visual C++ 2015–2022.',
   'Less than 6 GB free on the drive of the default install folder: choose a folder on another drive at the engine step.':
@@ -190,6 +193,10 @@ export const gtxPtBR: Record<string, string> = {
   'The game folder cannot be inside the install folder.': 'A pasta do jogo não pode ficar dentro da pasta de instalação.',
   'Not enough free space on this drive: VODKA GTX 10 needs about 6 GB for the engine and its shader cache. Choose a folder on another drive.':
     'Não há espaço livre suficiente nesta unidade: o VODKA GTX 10 precisa de cerca de 6 GB para o motor e o cache de shaders. Escolha uma pasta em outra unidade.',
+  'The downloaded launcher could not remember the install ({error:#}): from now on, open VODKA-GTX10.exe from {}.':
+    'O launcher baixado não conseguiu guardar onde ficou a instalação ({error:#}): daqui em diante, abra o VODKA-GTX10.exe em {}.',
+  'The Desktop and Start menu shortcuts could not be created ({error:#}): open VODKA-GTX10.exe from {}.':
+    'Não foi possível criar os atalhos na Área de Trabalho e no menu Iniciar ({error:#}): abra o VODKA-GTX10.exe em {}.',
   'Windows does not let this folder be written to. Choose a folder of your own, such as C:\\Games\\VODKA-GTX10.':
     'O Windows não deixa gravar nesta pasta. Escolha uma pasta sua, como C:\\Jogos\\VODKA-GTX10.',
   'Starting PowerShell to create the shortcuts': 'Abrindo o PowerShell para criar os atalhos',

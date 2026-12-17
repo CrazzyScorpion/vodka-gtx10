@@ -31,6 +31,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { LAUNCHER_LANGUAGES, localizeTree, setLanguage, t, watchTranslations } from './i18n'
+import { RUNTIME_COUNT } from './wizard-steps'
 import { runWizard, type WizardEnd } from './wizard'
 import {
   applyThemeToDocument,
@@ -154,7 +155,7 @@ let savingCount = 0
 let saveFlashText = ''
 let saveFlashTimer: number | undefined
 let ready = false
-/** The driver or the engine changed since the shaders were built (`shader_stamp_stale`). */
+/** The engine changed since the shaders were built (`shader_stamp_stale`). */
 let shaderStale = false
 /** Repair or report running from the Play page. */
 let maintenanceBusy: 'repair' | 'report' | null = null
@@ -1151,7 +1152,7 @@ function renderFactsBarInner(): string {
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
   const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
+  const totalCount = packages.length || RUNTIME_COUNT
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
@@ -1251,7 +1252,7 @@ function renderDriverNotice(): string {
     <div class="callout" role="note">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <p class="callout-text">${esc(t('The NVIDIA driver or the engine changed since the shaders were built: the next start builds them again. Building them now is faster.'))}</p>
+        <p class="callout-text">${esc(t('The engine changed since the shaders were built: the next start builds them again. Building them now is faster.'))}</p>
       </div>
       <div class="callout-actions">
         <button type="button" class="btn sm primary" data-action="build-shaders-now">${esc(t('Build now'))}</button>
@@ -2447,7 +2448,7 @@ function renderRuntimes(): string {
             <span class="card-title">Verified Runtimes</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span>${verifiedCount}/${packages.length || RUNTIME_COUNT} Verified</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -4396,7 +4397,7 @@ async function main(): Promise<void> {
   let afterWizard: WizardEnd = 'launcher'
   const wizardRan = !config.wizard.done
   if (wizardRan) {
-    afterWizard = await runWizard(app, config, c => invoke<void>('save_config', { config: c }))
+    afterWizard = await runWizard(app, config, c => invoke<void>('save_config', { config: c }), boot.notes)
   }
   mountShell()
   syncShellTranslations()
@@ -4465,6 +4466,7 @@ async function main(): Promise<void> {
     void applyUiScale()
   })
 
+  if (!wizardRan && boot.notes.length) setNotice(boot.notes.map(note => t(note)).join('\n'), true)
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }

@@ -1,6 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { STEPS, canAdvance, engineInstalled, firstPending } from './wizard-steps.ts'
+import { readFileSync } from 'node:fs'
+import {
+  RUNTIME_COUNT,
+  STEPS,
+  canAdvance,
+  engineInstalled,
+  firstPending,
+  formatGb,
+  frameGenerationLabel,
+  shadersBuilt,
+} from './wizard-steps.ts'
 
 const ok = { pcBlocking: 0, gameOk: true, engineOk: true, requiredRuntimesOk: true, shadersDone: true, shadersSkipped: false }
 
@@ -38,4 +48,29 @@ test('the engine counts as installed only after the wizard installed it', () => 
     engineInstalled({ paths: { larpExe: 'D:\\VODKA-GTX10\\vodka.exe' }, wizard: { installDir: 'D:\\VODKA-GTX10' } }),
     true,
   )
+})
+
+test('sizes read with the decimal mark of the chosen language', () => {
+  assert.equal(formatGb(8090, 'pt-BR'), '7,9 GB')
+  assert.equal(formatGb(8090, 'en'), '7.9 GB')
+  assert.equal(formatGb(16384, 'pt-BR'), '16,0 GB')
+  assert.equal(formatGb(null, 'pt-BR'), '—')
+})
+
+test('the summary names frame generation the way the setting lists it', () => {
+  assert.equal(frameGenerationLabel('2x'), '2×')
+  assert.equal(frameGenerationLabel('off'), 'Off')
+})
+
+test('skipped shaders do not count as built, even with the engine stamped', () => {
+  const stamp = { driver: '581.57', engineSha256: 'ab12' }
+  assert.equal(shadersBuilt({ shaders: stamp, shadersSkipped: true }), false)
+  assert.equal(shadersBuilt({ shaders: stamp, shadersSkipped: false }), true)
+  assert.equal(shadersBuilt({ shaders: null, shadersSkipped: false }), false)
+})
+
+test('the runtime count shown before the list loads is the engine list', () => {
+  const rust = readFileSync(new URL('../src-tauri/src/runtimes.rs', import.meta.url), 'utf8')
+  const shipped = rust.split('#[cfg(test)]')[0]
+  assert.equal(shipped.match(/^\s+id: "/gm)?.length, RUNTIME_COUNT)
 })

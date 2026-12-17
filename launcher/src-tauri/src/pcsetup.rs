@@ -800,10 +800,16 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 /// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
 /// `extra` (a folder the user picked). VODKA's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    find_saves_in(local.as_deref(), current, extra)
+}
+
+/// `find_saves` with `%LOCALAPPDATA%` given, so tests do not read this PC's.
+fn find_saves_in(local: Option<&Path>, current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+    if let Some(local) = local {
         candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
-        for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
                 continue;
@@ -960,7 +966,8 @@ mod tests {
         let own = vodka.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&vodka, Some(&larp));
+        // No %LOCALAPPDATA%: a PC with LarpCity saves of its own would add a second source.
+        let found = find_saves_in(None, &vodka, Some(&larp));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 

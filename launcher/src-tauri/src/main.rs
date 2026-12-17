@@ -32,6 +32,8 @@ use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
 #[derive(Clone)]
 struct Launcher {
     base: PathBuf,
+    /// What the launcher that handed off to this one could not do (`install::note_args`).
+    notes: Vec<String>,
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
@@ -52,6 +54,7 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    notes: Vec<String>,
 }
 
 #[tauri::command]
@@ -67,6 +70,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        notes: state.notes.clone(),
     }
 }
 
@@ -304,21 +308,33 @@ fn finish_install(
 ) -> Reply<()> {
     reply((|| {
         let _settings = state.settings_io.lock().unwrap();
-        install::installed_config(&install_dir, &game_dir, &language).save(&install_dir)?;
+        // Installing again over an earlier install keeps that install's settings.
+        let earlier = install_dir
+            .join("launcher-config.json")
+            .is_file()
+            .then(|| Config::load(&install_dir).ok())
+            .flatten();
+        match earlier {
+            Some(earlier) => install::reinstalled_config(earlier, &install_dir, &game_dir, &language),
+            None => install::installed_config(&install_dir, &game_dir, &language),
+        }
+        .save(&install_dir)?;
         // The launcher that started from elsewhere (Downloads) remembers the install, so
         // opening it again opens the installed one.
-        if state.base != install_dir {
+        let remembered = if state.base != install_dir {
             let mut here = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
             here.wizard.install_dir = install_dir.clone();
             here.language = language.clone();
-            let _ = here.save(&state.base);
-        }
+            here.save(&state.base)
+        } else {
+            Ok(())
+        };
         let running = std::env::current_exe().context("Locating the launcher")?;
         let target = install::ensure_launcher(&install_dir, &running)?;
-        if let Err(error) = install::create_shortcuts(&target) {
-            eprintln!("shortcuts: {error:#}");
-        }
+        // Neither failure stops the install: the installed launcher shows them.
+        let notes = install::handoff_notes(remembered, install::create_shortcuts(&target), &install_dir);
         process::command(&target)
+            .args(install::note_args(&notes))
             .current_dir(&install_dir)
             .spawn()
             .with_context(|| format!("Starting {}", target.display()))?;
@@ -396,7 +412,13 @@ async fn make_report(app: AppHandle, state: State<'_, Launcher>, config: Config)
         reply((|| {
             let pc = pccheck::pc_report(install_dir_of(&config).as_deref());
             let desktop = app.path().desktop_dir().context("The Desktop folder could not be located")?;
-            let path = report::write_report(&base, &pc, &desktop)?;
+            // An empty data folder means the engine's default: its own folder.
+            let data_dir = if config.paths.data_dir.as_os_str().is_empty() {
+                config.paths.larp_exe.parent().map(Path::to_path_buf).unwrap_or_default()
+            } else {
+                config.paths.data_dir.clone()
+            };
+            let path = report::write_report(&base, &data_dir, &pc, &desktop)?;
             let explorer = std::env::var_os("WINDIR")
                 .map(PathBuf::from)
                 .context("The Windows folder could not be located")?
@@ -553,6 +575,7 @@ fn main() {
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
                 base,
+                notes: install::notes_from_args(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned())),
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),

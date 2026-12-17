@@ -84,7 +84,7 @@ const NOT_SHOWN = new Set([
   'titan xp', 'Program Files', 'Program Files (x86)', 'LARP Launcher/0.1', 'panicked at ', 'larp: unhandled exception',
   'title said:', 'unrecognized subcommand', 'unknown command', 'unexpected argument', 'unknown subcommand',
   'paging file is too small', 'llvm error: out of memory', 'd3d12 xdxr error', 'out of memory', ' translated of ',
-  'rest is not empty', 'settings.ini has a folder',
+  'rest is not empty', 'settings.ini has a folder', 'microsoft basic',
 ])
 
 /** The English sentences in the backend's code, outside its tests, logs and commands. */

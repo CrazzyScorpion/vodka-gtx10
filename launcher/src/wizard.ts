@@ -6,7 +6,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import { icons } from './controls'
-import { t } from './i18n'
+import { getLanguage, t } from './i18n'
 import type {
   Config,
   GameInfo,
@@ -18,7 +18,18 @@ import type {
   UpdateProgress,
   Values,
 } from './types'
-import { STEPS, canAdvance, engineInstalled, firstPending, type WizardFacts, type WizardStep } from './wizard-steps'
+import {
+  FRAME_GENERATION,
+  STEPS,
+  canAdvance,
+  engineInstalled,
+  firstPending,
+  formatGb,
+  frameGenerationLabel,
+  shadersBuilt,
+  type WizardFacts,
+  type WizardStep,
+} from './wizard-steps'
 
 /** How the wizard ended: the player clicked Play, or asked for the launcher. */
 export type WizardEnd = 'play' | 'launcher'
@@ -48,7 +59,6 @@ const RESOLUTIONS = ['1280x720', '1600x900', '1920x1080', '2560x1440']
 const UPSCALERS: [string, string][] = [['xess', 'Intel XeSS'], ['fsr', 'AMD FSR']]
 const UPSCALER_NAMES: Record<string, string> = { xess: 'XeSS', fsr: 'FSR', dlss: 'DLSS', off: 'Off' }
 const MODES = ['ultra quality', 'quality', 'balanced', 'performance', 'ultra performance']
-const FRAME_GENERATION: [string, string][] = [['2x', '2×'], ['off', 'Off']]
 /** 'ultra quality' → 'Ultra quality', the key t() knows. */
 const modeLabel = (mode: string) => t(mode.replace(/^./, c => c.toUpperCase()))
 const VCREDIST_PROBLEM = 'The Microsoft Visual C++ 2015–2022 x64 runtime is missing.'
@@ -58,6 +68,8 @@ interface WizardState {
   facts: WizardFacts
   busy: boolean
   error: string
+  /** The hand-off's notes, shown until the player moves to another step. */
+  notes: string[]
   pc: PcCheck | null
   game: GameInfo | null
   installDir: string
@@ -82,7 +94,7 @@ function message(error: unknown): string {
 }
 
 function gb(mb: number | null): string {
-  return mb === null ? '—' : `${(mb / 1024).toFixed(1)} GB`
+  return formatGb(mb, getLanguage())
 }
 
 function minutes(ms: number): string {
@@ -102,15 +114,17 @@ export async function runWizard(
   root: HTMLElement,
   cfg: Config,
   save: (c: Config) => Promise<void>,
+  notes: string[] = [],
 ): Promise<WizardEnd> {
   const state: WizardState = {
+    notes,
     step: 'pc',
     facts: {
       pcBlocking: 0,
       gameOk: false,
       engineOk: engineInstalled(cfg),
       requiredRuntimesOk: false,
-      shadersDone: !!cfg.wizard.shaders,
+      shadersDone: shadersBuilt(cfg.wizard),
       shadersSkipped: cfg.wizard.shadersSkipped,
     },
     busy: false,
@@ -321,6 +335,13 @@ export async function runWizard(
   async function skipShaders(): Promise<void> {
     cfg.wizard.shadersSkipped = true
     state.facts.shadersSkipped = true
+    // The game builds them at its first start; the engine's stamp lets the Play page say when
+    // a later engine needs them again. Without one the launcher only stays quiet about it.
+    try {
+      cfg.wizard.shaders = await invoke<ShaderStamp>('shader_stamp', { larpExe: cfg.paths.larpExe })
+    } catch {
+      cfg.wizard.shaders = null
+    }
     await save(cfg)
     await go('play')
   }
@@ -503,12 +524,15 @@ export async function runWizard(
 
   function playView(): string {
     const s = state.settings
+    const frameGeneration = (s.frame_generation ?? '2x') === 'off'
+      ? t('frame generation off')
+      : t('frame generation {0}', frameGenerationLabel(s.frame_generation ?? '2x'))
     const rows: [string, string][] = [
       [t('Game'), cfg.paths.gameDir],
       [t('Install folder'), cfg.wizard.installDir || cfg.paths.larpExe],
       [t('Console profile'), 'Xbox Series S'],
-      [t('Picture'), `${t(UPSCALER_NAMES[s.upscaler ?? 'xess'] ?? s.upscaler ?? '')} · ${modeLabel(s.upscaler_mode ?? 'quality')} · ${t('frame generation {0}', s.frame_generation ?? '2x')}`],
-      [t('Shaders'), cfg.wizard.shaders ? t('Built') : t('Skipped: the first start takes about 20 minutes')],
+      [t('Picture'), `${t(UPSCALER_NAMES[s.upscaler ?? 'xess'] ?? s.upscaler ?? '')} · ${modeLabel(s.upscaler_mode ?? 'quality')} · ${frameGeneration}`],
+      [t('Shaders'), shadersBuilt(cfg.wizard) ? t('Built') : t('Skipped: the first start takes about 20 minutes')],
     ]
     return `
       <p class="wizard-lead">${esc(t('Everything is in place. The launcher also made a "VODKA GTX 10" shortcut on the Desktop and in the Start menu.'))}</p>
@@ -548,7 +572,7 @@ export async function runWizard(
       </li>`).join('')
     body.innerHTML = `<h1>${esc(t(TITLES[state.step]))}</h1>${VIEWS[state.step]()}`
     paintShaderProgress()
-    errorLine.textContent = state.error ? t(state.error) : ''
+    errorLine.textContent = state.error ? t(state.error) : state.notes.map(note => t(note)).join(' ')
     const shaderRunning = !!state.shader?.active
     backButton.disabled = current === 0 || state.busy || shaderRunning
     nextButton.hidden = state.step === 'play'
@@ -568,11 +592,12 @@ export async function runWizard(
         case 'win-min': await getCurrentWindow().minimize(); break
         case 'win-close': await getCurrentWindow().close(); break
         case 'back': {
+          state.notes = []
           const index = STEPS.indexOf(state.step)
           if (index > 0) await go(STEPS[index - 1])
           break
         }
-        case 'next': await next(); break
+        case 'next': state.notes = []; await next(); break
         case 'recheck': await guard(checkPc); break
         case 'vcredist': await guard(() => invoke<void>('open_link', { name: 'vcredist' })); break
         case 'choose-game': await chooseGame(); break

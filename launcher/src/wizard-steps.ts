@@ -1,4 +1,5 @@
-// The setup wizard's rule for moving on: pure, so `node --test` checks it without a window.
+// The setup wizard's rule for moving on, and the labels it shows: pure, so `node --test` checks
+// them without a window.
 
 export type WizardStep = 'pc' | 'game' | 'engine' | 'components' | 'settings' | 'shaders' | 'play'
 
@@ -40,4 +41,26 @@ export function firstPending(f: WizardFacts): WizardStep {
  */
 export function engineInstalled(cfg: { paths: { larpExe: string }; wizard: { installDir: string } }): boolean {
   return !!cfg.paths.larpExe && !!cfg.wizard.installDir
+}
+
+/** Whether the shaders were built: a skip also stamps the engine, so a stamp alone does not say. */
+export function shadersBuilt(wizard: { shaders: unknown; shadersSkipped: boolean }): boolean {
+  return !!wizard.shaders && !wizard.shadersSkipped
+}
+
+/** How many runtimes the engine list has (runtimes.rs), shown before the list loads. */
+export const RUNTIME_COUNT = 4
+
+/** The frame generation choices: value and English label. */
+export const FRAME_GENERATION: readonly [string, string][] = [['2x', '2×'], ['off', 'Off']]
+
+export function frameGenerationLabel(value: string): string {
+  return FRAME_GENERATION.find(([v]) => v === value)?.[1] ?? value
+}
+
+/** Megabytes as gigabytes with one decimal, in the language's own decimal mark. */
+export function formatGb(mb: number | null, language: string): string {
+  if (mb === null) return '—'
+  const number = new Intl.NumberFormat(language, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  return `${number.format(mb / 1024)} GB`
 }

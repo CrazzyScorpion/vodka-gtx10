@@ -91,7 +91,7 @@ export interface ShaderStamp {
   engineSha256: string
 }
 
-export type GpuClass = 'pascal' | 'gtx16' | 'rtx' | 'unsupported'
+export type GpuClass = 'pascal' | 'gtx16' | 'rtx' | 'unsupported' | 'nodriver'
 
 export interface PcReport {
   gpu: string | null
@@ -139,6 +139,8 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  /** What the launcher that handed off to this one could not do. */
+  notes: string[]
 }
 
 export interface UpdateInfo {

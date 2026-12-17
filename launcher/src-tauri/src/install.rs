@@ -103,16 +103,25 @@ pub fn install_target(chosen: &Path) -> PathBuf {
 /// Series S at 1920x1080, and the wizard resuming at the components step.
 pub fn installed_config(install_dir: &Path, game_dir: &Path, language: &str) -> Config {
     let mut cfg = Config::default();
+    cfg.launch.console = "series-s".into();
+    cfg.launch.resolution = "1920x1080".into();
+    reinstalled_config(cfg, install_dir, game_dir, language)
+}
+
+/// `existing`, the config an earlier install left in `install_dir`, pointed at this
+/// install: the player's launch options, theme and shader stamp stay, and the wizard
+/// resumes at the components step.
+pub fn reinstalled_config(existing: Config, install_dir: &Path, game_dir: &Path, language: &str) -> Config {
+    let mut cfg = existing;
     cfg.paths.game_dir = game_dir.to_owned();
     cfg.paths.larp_exe = install_dir.join("vodka.exe");
     cfg.paths.data_dir = install_dir.join("data");
     cfg.paths.cache_dir = install_dir.join("cache");
     // Beside vodka.exe, as the engine keeps it on its own: never in the game folder.
     cfg.paths.bindings = install_dir.join("bindings.ini");
-    cfg.launch.console = "series-s".into();
-    cfg.launch.resolution = "1920x1080".into();
     cfg.language = language.into();
     cfg.wizard.step = "components".into();
+    cfg.wizard.done = false;
     cfg.wizard.install_dir = install_dir.to_owned();
     cfg
 }
@@ -168,6 +177,44 @@ fn shortcut_command(target: &Path) -> Command {
     command
 }
 
+/// What the installed launcher tells the player when the hand-off half worked: the
+/// download could not remember the install, or the shortcuts could not be made.
+pub fn handoff_notes(remembered: Result<()>, shortcuts: Result<()>, install_dir: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Err(error) = remembered {
+        notes.push(format!(
+            "The downloaded launcher could not remember the install ({error:#}): from now on, open VODKA-GTX10.exe from {}.",
+            install_dir.display()
+        ));
+    }
+    if let Err(error) = shortcuts {
+        notes.push(format!(
+            "The Desktop and Start menu shortcuts could not be created ({error:#}): open VODKA-GTX10.exe from {}.",
+            install_dir.display()
+        ));
+    }
+    notes
+}
+
+const NOTE_ARG: &str = "--note";
+
+/// The command-line arguments that carry `notes` to the installed launcher.
+pub fn note_args(notes: &[String]) -> Vec<String> {
+    notes.iter().flat_map(|note| [NOTE_ARG.to_owned(), note.clone()]).collect()
+}
+
+/// The notes a launcher was started with (`note_args`), in order.
+pub fn notes_from_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut args = args.into_iter();
+    let mut notes = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == NOTE_ARG {
+            notes.extend(args.next());
+        }
+    }
+    notes
+}
+
 /// The driver and engine the shaders are built for now: the NVIDIA driver version (empty
 /// when it cannot be read) and the SHA-256 of `vodka.exe`.
 pub fn current_stamp(larp_exe: &Path) -> Result<ShaderStamp> {
@@ -182,15 +229,17 @@ pub fn current_stamp(larp_exe: &Path) -> Result<ShaderStamp> {
     })
 }
 
-/// Whether shaders built for `saved` need building again on `now`: a new driver or a
-/// new engine.
+/// Whether shaders built for `saved` need building again on `now`: a new engine only.
+/// The translation does not depend on the driver; a new driver rebuilds its own pipeline
+/// cache at the next start, which no build here can do ahead of time.
 pub fn stamp_is_stale(saved: &ShaderStamp, now: &ShaderStamp) -> bool {
-    saved != now
+    saved.engine_sha256 != now.engine_sha256
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::anyhow;
     use std::fs;
 
     fn stamp(driver: &str) -> ShaderStamp {
@@ -260,9 +309,49 @@ mod tests {
     }
 
     #[test]
-    fn a_new_driver_makes_the_shaders_stale() {
-        assert!(stamp_is_stale(&stamp("581.57"), &stamp("591.44")));
+    fn a_hand_off_that_half_worked_leaves_notes() {
+        let install = Path::new(r"C:\Jogos\VODKA-GTX10");
+        assert!(handoff_notes(Ok(()), Ok(()), install).is_empty());
+        let notes = handoff_notes(Err(anyhow!("disk full")), Err(anyhow!("PowerShell could not create the shortcuts")), install);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("disk full") && notes[0].contains(r"C:\Jogos\VODKA-GTX10"), "{}", notes[0]);
+        assert!(notes[1].contains("shortcuts could not be created") && notes[1].contains(r"C:\Jogos\VODKA-GTX10"), "{}", notes[1]);
+    }
+
+    #[test]
+    fn notes_travel_to_the_installed_launcher_as_arguments() {
+        let notes = vec!["first: a".to_owned(), "second".to_owned()];
+        let mut args = vec!["VODKA-GTX10.exe".to_owned(), "--other".to_owned()];
+        args.extend(note_args(&notes));
+        assert_eq!(notes_from_args(args), notes);
+    }
+
+    #[test]
+    fn reinstalling_keeps_the_players_settings() {
+        let mut before = installed_config(Path::new(r"C:\Old"), Path::new(r"D:\Game"), "pt-BR");
+        before.launch.resolution = "2560x1440".into();
+        before.theme.preset = "paper".into();
+        before.wizard.done = true;
+        before.wizard.shaders = Some(stamp("581.57"));
+        let cfg = reinstalled_config(before, Path::new(r"C:\VODKA-GTX10"), Path::new(r"E:\Game"), "en");
+        assert_eq!(cfg.launch.resolution, "2560x1440");
+        assert_eq!(cfg.theme.preset, "paper");
+        assert_eq!(cfg.wizard.shaders, Some(stamp("581.57")));
+        assert_eq!(cfg.paths.larp_exe, Path::new(r"C:\VODKA-GTX10\vodka.exe"));
+        assert_eq!(cfg.paths.data_dir, Path::new(r"C:\VODKA-GTX10\data"));
+        assert_eq!(cfg.paths.game_dir, Path::new(r"E:\Game"));
+        assert_eq!(cfg.language, "en");
+        assert_eq!((cfg.wizard.step.as_str(), cfg.wizard.done), ("components", false));
+    }
+
+    #[test]
+    fn only_a_new_engine_makes_the_shaders_stale() {
+        // The translated shaders do not depend on the driver: building again after a
+        // driver update would translate nothing.
+        assert!(!stamp_is_stale(&stamp("581.57"), &stamp("591.44")));
         assert!(!stamp_is_stale(&stamp("581.57"), &stamp("581.57")));
+        let new_engine = ShaderStamp { driver: "581.57".into(), engine_sha256: "cd".repeat(32) };
+        assert!(stamp_is_stale(&stamp("581.57"), &new_engine));
     }
 
     #[test]

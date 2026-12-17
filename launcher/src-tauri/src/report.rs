@@ -54,9 +54,10 @@ fn replace_any_case(text: &str, needle: &str, with: &str) -> String {
 }
 
 /// Writes `VODKA-GTX10-report-<time>.zip` into `dest_dir`: the launcher's and the game's
-/// logs from `base\logs`, `system.txt` (this PC, the launcher and Windows versions) and
-/// `launcher-config.json`, every text scrubbed of the Windows user.
-pub fn write_report(base: &Path, report: &PcReport, dest_dir: &Path) -> Result<PathBuf> {
+/// logs from `base\logs`, the engine's `crashes.log` from `data_dir`, `system.txt` (this
+/// PC, the launcher and Windows versions) and `launcher-config.json`, every text scrubbed
+/// of the Windows user.
+pub fn write_report(base: &Path, data_dir: &Path, report: &PcReport, dest_dir: &Path) -> Result<PathBuf> {
     let profile = std::env::var("USERPROFILE").unwrap_or_default();
     let user = std::env::var("USERNAME").unwrap_or_default();
     let clean = |text: &str| scrub(text, &profile, &user);
@@ -75,9 +76,12 @@ pub fn write_report(base: &Path, report: &PcReport, dest_dir: &Path) -> Result<P
         Ok(())
     };
 
-    // play*.log come from start-gtx10.cmd; the launcher writes the game's output to launcher.log.
-    for log in ["play.log", "play-previous.log", "launcher.log"] {
-        if let Ok(bytes) = fs::read(base.join("logs").join(log)) {
+    // play*.log come from start-gtx10.cmd; the launcher writes the game's output to
+    // launcher.log; the engine keeps each crash in crashes.log beside the title's data.
+    let logs = ["play.log", "play-previous.log", "launcher.log"].map(|log| (log, base.join("logs").join(log)));
+    let crashes = ("crashes.log", data_dir.join(crate::gtx::TITLE_ID).join("crashes.log"));
+    for (log, file) in logs.into_iter().chain([crashes]) {
+        if let Ok(bytes) = fs::read(&file) {
             let tail = &bytes[bytes.len().saturating_sub(LOG_TAIL)..];
             add(&format!("logs/{log}"), clean(&String::from_utf8_lossy(tail)))?;
         }
@@ -144,6 +148,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(base.join("launcher-config.json"), "{}").unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(data.join("7952987A")).unwrap();
+        std::fs::write(data.join("7952987A").join("crashes.log"), format!(r"fault in {profile}\game")).unwrap();
         let report = PcReport {
             gpu: Some("NVIDIA GeForce GTX 1080".into()),
             gpu_class: crate::gpu::GpuClass::Pascal,
@@ -155,13 +162,16 @@ mod tests {
             free_disk_mb: Some(100_000),
             multi_gpu: false,
         };
-        let path = write_report(&base, &report, &temp.path().join("desk")).unwrap();
+        let path = write_report(&base, &data, &report, &temp.path().join("desk")).unwrap();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("VODKA-GTX10-report-") && name.ends_with(".zip"), "{name}");
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let mut names: Vec<_> = zip.file_names().map(str::to_owned).collect();
         names.sort();
-        assert_eq!(names, ["launcher-config.json", "logs/launcher.log", "system.txt"]);
+        assert_eq!(names, ["launcher-config.json", "logs/crashes.log", "logs/launcher.log", "system.txt"]);
+        let mut crashes = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("logs/crashes.log").unwrap(), &mut crashes).unwrap();
+        assert_eq!(crashes, r"fault in %USERPROFILE%\game");
         let mut log = String::new();
         std::io::Read::read_to_string(&mut zip.by_name("logs/launcher.log").unwrap(), &mut log)
             .unwrap();

@@ -50,6 +50,10 @@ pub fn problems(report: &PcReport) -> Vec<Problem> {
             true,
             "This graphics card is not supported. VODKA GTX 10 needs an NVIDIA GeForce GTX 10 card.",
         ),
+        GpuClass::NoDriver => add(
+            true,
+            "Windows has no graphics driver for this card: install the NVIDIA GeForce driver, restart, then check again.",
+        ),
     }
     if !report.avx2 {
         add(true, "This processor has no AVX2, which vodka.exe needs.");
@@ -78,7 +82,7 @@ pub fn pc_report(install_dir: Option<&Path>) -> PcReport {
     let facts = crate::pcsetup::facts();
     let gpu = (!facts.gpu.is_empty()).then(|| facts.gpu.clone());
     PcReport {
-        gpu_class: gpu.as_deref().map_or(GpuClass::Unsupported, crate::gpu::classify),
+        gpu_class: gpu.as_deref().map_or(GpuClass::NoDriver, crate::gpu::classify),
         gpu,
         vram_mb: (facts.vram_gb * 1024.0).round() as u64,
         driver: facts.nvidia_driver.map(driver_text),
@@ -159,6 +163,22 @@ mod tests {
         let found = problems(&report);
         assert_eq!(found.len(), 1);
         assert!(!found[0].blocking);
+    }
+
+    #[test]
+    fn a_pc_without_a_graphics_driver_is_told_to_install_it() {
+        for gpu in [Some("Microsoft Basic Display Adapter"), None] {
+            let report = PcReport {
+                gpu: gpu.map(Into::into),
+                gpu_class: gpu.map_or(GpuClass::NoDriver, crate::gpu::classify),
+                driver: None,
+                ..gtx1080()
+            };
+            let found = problems(&report);
+            assert_eq!(found.len(), 1, "{report:?}");
+            assert!(found[0].blocking);
+            assert!(found[0].text.contains("install the NVIDIA GeForce driver"), "{}", found[0].text);
+        }
     }
 
     #[test]
