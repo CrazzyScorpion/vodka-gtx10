@@ -1,4 +1,5 @@
 import { extraLocales, zhCNExtra } from './locales/extra'
+import { gtxPtBR, gtxPtBRPatterns, translateText } from './locales/gtx'
 import { zhCN } from './locales/zh-CN'
 import type { Language } from './types'
 
@@ -19,6 +20,7 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
 
 const SUPPORTED = new Set<string>(LAUNCHER_LANGUAGES.map(([code]) => code))
 const ZH_CN_MERGED: Record<string, string> = { ...zhCN, ...zhCNExtra }
+const PT_BR_MERGED: Record<string, string> = { ...extraLocales['pt-BR'], ...gtxPtBR }
 
 let language: Language = 'en'
 
@@ -37,6 +39,7 @@ function lookup(source: string): string {
   if (language === 'zh-CN') {
     return Object.hasOwn(ZH_CN_MERGED, source) ? ZH_CN_MERGED[source] : source
   }
+  if (language === 'pt-BR') return translateText(source, PT_BR_MERGED, gtxPtBRPatterns)
   const table = extraLocales[language]
   return table && Object.hasOwn(table, source) ? table[source] : source
 }

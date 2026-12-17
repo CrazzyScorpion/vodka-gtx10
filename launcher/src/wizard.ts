@@ -49,6 +49,8 @@ const UPSCALERS: [string, string][] = [['xess', 'Intel XeSS'], ['fsr', 'AMD FSR'
 const UPSCALER_NAMES: Record<string, string> = { xess: 'XeSS', fsr: 'FSR', dlss: 'DLSS', off: 'Off' }
 const MODES = ['ultra quality', 'quality', 'balanced', 'performance', 'ultra performance']
 const FRAME_GENERATION: [string, string][] = [['2x', '2×'], ['off', 'Off']]
+/** 'ultra quality' → 'Ultra quality', the key t() knows. */
+const modeLabel = (mode: string) => t(mode.replace(/^./, c => c.toUpperCase()))
 const VCREDIST_PROBLEM = 'The Microsoft Visual C++ 2015–2022 x64 runtime is missing.'
 
 interface WizardState {
@@ -454,7 +456,7 @@ export async function runWizard(
         <label>${esc(t('Upscaler'))}</label>
         ${select('upscaler', s.upscaler ?? 'xess', UPSCALERS)}
         <label>${esc(t('Upscaler mode'))}</label>
-        ${select('upscaler_mode', s.upscaler_mode ?? 'quality', MODES.map(m => [m, t(m.replace(/^./, c => c.toUpperCase()))]))}
+        ${select('upscaler_mode', s.upscaler_mode ?? 'quality', MODES.map(m => [m, modeLabel(m)]))}
         <label>${esc(t('Frame generation'))}</label>
         ${select('frame_generation', s.frame_generation ?? '2x', FRAME_GENERATION.map(([v, l]) => [v, t(l)]))}
       </div>`
@@ -501,7 +503,7 @@ export async function runWizard(
       [t('Game'), cfg.paths.gameDir],
       [t('Install folder'), cfg.wizard.installDir || cfg.paths.larpExe],
       [t('Console profile'), 'Xbox Series S'],
-      [t('Picture'), `${UPSCALER_NAMES[s.upscaler ?? 'xess'] ?? s.upscaler} · ${t(s.upscaler_mode ?? 'quality')} · ${t('frame generation {0}', s.frame_generation ?? '2x')}`],
+      [t('Picture'), `${t(UPSCALER_NAMES[s.upscaler ?? 'xess'] ?? s.upscaler ?? '')} · ${modeLabel(s.upscaler_mode ?? 'quality')} · ${t('frame generation {0}', s.frame_generation ?? '2x')}`],
       [t('Shaders'), cfg.wizard.shaders ? t('Built') : t('Skipped: the first start takes about 20 minutes')],
     ]
     return `
