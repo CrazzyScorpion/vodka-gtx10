@@ -132,19 +132,19 @@ fn elevated_powershell(script: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-struct Facts {
-    gpu: String,
+pub(crate) struct Facts {
+    pub(crate) gpu: String,
     vendor: u32,
-    vram_gb: f64,
+    pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
-    nvidia_driver: Option<(u32, u32)>,
+    pub(crate) nvidia_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
-    adapters: usize,
-    ram_gb: f64,
+    pub(crate) adapters: usize,
+    pub(crate) ram_gb: f64,
 }
 
 #[cfg(windows)]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     use windows::Win32::{
         Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -197,7 +197,7 @@ fn facts() -> Facts {
 }
 
 #[cfg(not(windows))]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     Facts::default()
 }
 
@@ -632,14 +632,14 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
 }
 
 #[cfg(windows)]
-fn free_gb(path: &Path) -> Option<f64> {
+pub(crate) fn free_gb(path: &Path) -> Option<f64> {
     let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
     let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
     text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
 }
 
 #[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
+pub(crate) fn free_gb(_path: &Path) -> Option<f64> {
     None
 }
 

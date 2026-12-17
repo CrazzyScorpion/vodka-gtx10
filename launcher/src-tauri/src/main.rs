@@ -2,8 +2,10 @@
 
 mod bindings;
 mod config;
+mod gpu;
 mod gtx;
 mod hardware;
+mod pccheck;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -66,6 +68,18 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 #[tauri::command]
 fn hardware_info() -> hardware::Hardware {
     hardware::detect()
+}
+
+/// The wizard's PC step: what this PC has, and what blocks or deserves a warning.
+#[tauri::command]
+async fn pc_check(install_dir: Option<PathBuf>) -> Reply<pccheck::PcCheck> {
+    async_runtime::spawn_blocking(move || {
+        let report = pccheck::pc_report(install_dir.as_deref());
+        let problems = pccheck::problems(&report);
+        pccheck::PcCheck { report, problems }
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -246,6 +260,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("vcredist", "https://aka.ms/vs/17/release/vc_redist.x64.exe"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
@@ -364,6 +379,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            pc_check,
             check_path,
             save_config,
             load_settings,
