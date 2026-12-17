@@ -8,6 +8,7 @@ mod gtx;
 mod hardware;
 mod install;
 mod pccheck;
+mod preset;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -88,6 +89,13 @@ async fn pc_check(install_dir: Option<PathBuf>) -> Reply<pccheck::PcCheck> {
 #[tauri::command]
 fn inspect_game(dir: PathBuf) -> Reply<game::GameInfo> {
     reply(game::inspect(&dir))
+}
+
+/// The wizard's settings step: writes the settings tested on a GTX 1080 unless the
+/// player already has a settings.ini. Returns whether it wrote one.
+#[tauri::command]
+fn apply_tested_settings(data_dir: PathBuf) -> Reply<bool> {
+    reply(preset::write_tested_settings(&data_dir))
 }
 
 #[tauri::command]
@@ -475,6 +483,7 @@ fn main() {
             check_install_dir,
             install_engine,
             finish_install,
+            apply_tested_settings,
             check_path,
             save_config,
             load_settings,

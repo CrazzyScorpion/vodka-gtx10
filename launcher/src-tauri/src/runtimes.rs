@@ -44,6 +44,8 @@ enum Source {
 
 struct Package {
     id: &'static str,
+    /// The wizard waits for it (all four GTX 10 runtimes are needed today).
+    required: bool,
     title: &'static str,
     detail: &'static str,
     folder: &'static str,
@@ -54,6 +56,7 @@ struct Package {
 const PACKAGES: &[Package] = &[
     Package {
         id: "agility",
+        required: true,
         title: "Direct3D 12 Agility SDK 1.620.2",
         detail: "Microsoft’s Direct3D 12 runtime.",
         folder: "D3D12",
@@ -76,6 +79,7 @@ const PACKAGES: &[Package] = &[
     },
     Package {
         id: "sdl",
+        required: true,
         title: "SDL3 3.4.20",
         detail: "Window and controller support.",
         folder: "",
@@ -97,93 +101,8 @@ const PACKAGES: &[Package] = &[
         ],
     },
     Package {
-        id: "dlss",
-        title: "NVIDIA DLSS 310.9.16",
-        detail: "DLSS upscaling for GeForce RTX.",
-        folder: "dlss",
-        source: Source::Files {
-            base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
-        },
-        members: &[Member::new(
-            "nvngx_dlss.dll",
-            "",
-            "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
-        )],
-    },
-    Package {
-        id: "dlss-rr",
-        title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
-        detail: "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
-        folder: "dlss",
-        source: Source::Files {
-            base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
-        },
-        members: &[Member::new(
-            "nvngx_dlssd.dll",
-            "",
-            "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
-        )],
-    },
-    Package {
-        id: "dlss-int8",
-        title: "DLSS INT8 Accelerator 0.4.3-bugfix2",
-        detail: "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
-        folder: "dlss-int8",
-        source: Source::Archive {
-            url: "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
-            pin: Some("032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860"),
-        },
-        members: &[
-            // Use a private name so Windows only loads the DLL when VODKA requests it.
-            Member::new(
-                "dlssg_sm86.dll",
-                "version.dll",
-                "898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56",
-            ),
-            Member::new(
-                "dlssg_sm86/backend/sm86_backend.dll",
-                "dlssg_sm86/backend/sm86_backend.dll",
-                "2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb",
-            ),
-            Member::new(
-                "dlssg_sm86/kernels/fg_kernels.dll",
-                "dlssg_sm86/kernels/fg_kernels.dll",
-                "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
-            ),
-            Member::new(
-                "dlssg_sm86/runtime/nvngx_dlssg.dll",
-                "dlssg_sm86/runtime/nvngx_dlssg.dll",
-                "cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72",
-            ),
-            Member::new(
-                "dlssg_sm86/sr/nvngx_dlss.dll",
-                "dlssg_sm86/sr/nvngx_dlss.dll",
-                "858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2",
-            ),
-            Member::new(
-                "dlssg_sm86/sr/sr_kernels.dll",
-                "dlssg_sm86/sr/sr_kernels.dll",
-                "da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c",
-            ),
-            Member::new(
-                "dlssg_sm86/rr/nvngx_dlssd.dll",
-                "dlssg_sm86/rr/nvngx_dlssd.dll",
-                "8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf",
-            ),
-            Member::new(
-                "dlssg_sm86/rr/rr_kernels.dll",
-                "dlssg_sm86/rr/rr_kernels.dll",
-                "66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a",
-            ),
-            Member::new(
-                "THIRD_PARTY_NOTICES.txt",
-                "THIRD_PARTY_NOTICES.txt",
-                "4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9",
-            ),
-        ],
-    },
-    Package {
         id: "fsr",
+        required: true,
         title: "AMD FidelityFX 2.4.0",
         detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
         folder: "fsr",
@@ -210,6 +129,7 @@ const PACKAGES: &[Package] = &[
     },
     Package {
         id: "xess",
+        required: true,
         title: "Intel XeSS 3.0.2",
         detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA/AMD, 2×–4× on Intel Arc).",
         folder: "xess",
@@ -240,64 +160,7 @@ const PACKAGES: &[Package] = &[
             ),
         ],
     },
-    Package {
-        id: "streamline",
-        title: "NVIDIA Streamline 2.14.16",
-        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
-        folder: "streamline",
-        source: Source::Archive {
-            url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
-            pin: Some("32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b"),
-        },
-        // Member pins come from the archive verified against the release pin above.
-        members: &[
-            Member::new(
-                "sl.interposer.dll",
-                "bin/x64/sl.interposer.dll",
-                "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf",
-            ),
-            Member::new(
-                "sl.common.dll",
-                "bin/x64/sl.common.dll",
-                "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75",
-            ),
-            Member::new(
-                "sl.dlss_g.dll",
-                "bin/x64/sl.dlss_g.dll",
-                "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f",
-            ),
-            Member::new(
-                "sl.reflex.dll",
-                "bin/x64/sl.reflex.dll",
-                "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122",
-            ),
-            Member::new(
-                "sl.pcl.dll",
-                "bin/x64/sl.pcl.dll",
-                "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770",
-            ),
-            Member::new(
-                "nvngx_dlssg.dll",
-                "bin/x64/nvngx_dlssg.dll",
-                "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
-            ),
-        ],
-    },
-    Package {
-        id: "mfg",
-        title: "Universal MFG-Unlocker 1.7.3",
-        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).",
-        folder: "mfg",
-        source: Source::Archive {
-            url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
-            pin: Some("004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222"),
-        },
-        members: &[Member::new(
-            "MFGUnlocker.dll",
-            "MFGUnlocker.dll",
-            "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
-        )],
-    },
+
 ];
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -310,6 +173,7 @@ enum State {
 #[derive(Serialize)]
 pub struct Status {
     id: &'static str,
+    required: bool,
     title: &'static str,
     detail: &'static str,
     folder: &'static str,
@@ -383,6 +247,7 @@ fn status(root: &Path, package: &Package) -> Status {
     };
     Status {
         id: package.id,
+        required: package.required,
         title: package.title,
         detail: package.detail,
         folder: package.folder,
@@ -401,6 +266,7 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
             } else {
                 Status {
                     id: package.id,
+                    required: package.required,
                     title: package.title,
                     detail: package.detail,
                     folder: package.folder,
@@ -631,6 +497,15 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_gtx_runtimes_are_offered() {
+        let list = list(None);
+        let ids: Vec<_> = list.iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["agility", "sdl", "fsr", "xess"]);
+        let required: Vec<_> = list.iter().map(|s| s.required).collect();
+        assert_eq!(required, [true, true, true, true]);
+    }
 
     #[test]
     fn commit_creates_nested_runtime_directories() {
