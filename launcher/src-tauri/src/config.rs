@@ -125,8 +125,37 @@ impl Default for Theme {
     }
 }
 
+/// Portuguese on a Portuguese Windows, else English: the two languages the GTX 10
+/// edition's new screens are written in.
 fn default_language() -> String {
-    "en".into()
+    language_for_locale(&system_locale()).into()
+}
+
+/// The launcher language for a Windows locale name (`pt-BR`, `en-US`, ...).
+fn language_for_locale(locale: &str) -> &'static str {
+    if locale.get(..2).is_some_and(|lang| lang.eq_ignore_ascii_case("pt")) {
+        "pt-BR"
+    } else {
+        "en"
+    }
+}
+
+#[cfg(windows)]
+fn system_locale() -> String {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    let mut name = [0u16; 85];
+    // SAFETY: the buffer is LOCALE_NAME_MAX_LENGTH wide; the call writes at most that.
+    let len = unsafe { GetUserDefaultLocaleName(&mut name) };
+    if len > 1 {
+        String::from_utf16_lossy(&name[..len as usize - 1])
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(not(windows))]
+fn system_locale() -> String {
+    std::env::var("LANG").unwrap_or_default()
 }
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
@@ -138,6 +167,40 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+/// The setup wizard's progress (the launcher's first start), kept in launcher-config.json
+/// so a closed launcher comes back to the step it left.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Wizard {
+    /// The step to show: pc, game, engine, components, settings, shaders or play.
+    pub step: String,
+    pub done: bool,
+    /// Where the engine is installed; empty until the engine step.
+    pub install_dir: PathBuf,
+    /// The driver and engine the shaders were last built for.
+    pub shaders: Option<ShaderStamp>,
+    pub shaders_skipped: bool,
+}
+
+impl Default for Wizard {
+    fn default() -> Self {
+        Self {
+            step: "pc".into(),
+            done: false,
+            install_dir: PathBuf::new(),
+            shaders: None,
+            shaders_skipped: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderStamp {
+    pub driver: String,
+    pub engine_sha256: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -146,6 +209,7 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
+    pub wizard: Wizard,
 }
 
 impl Default for Config {
@@ -155,6 +219,7 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             language: default_language(),
+            wizard: Wizard::default(),
         }
     }
 }
@@ -485,6 +550,23 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_config_starts_the_wizard_at_the_pc_step() {
+        let config: Config = serde_json::from_str(r#"{"launch": {"console": "series-s"}}"#).unwrap();
+        assert_eq!(config.wizard.step, "pc");
+        assert!(!config.wizard.done);
+        assert_eq!(config.wizard.shaders, None);
+    }
+
+    #[test]
+    fn portuguese_windows_gets_portuguese() {
+        assert_eq!(language_for_locale("pt-BR"), "pt-BR");
+        assert_eq!(language_for_locale("pt-PT"), "pt-BR");
+        assert_eq!(language_for_locale("en-US"), "en");
+        assert_eq!(language_for_locale("es-ES"), "en");
+        assert_eq!(language_for_locale(""), "en");
+    }
 
     #[test]
     fn is_launcher_exe_recognizes_gtx_launcher() {

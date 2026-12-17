@@ -1,0 +1,194 @@
+//! Where the GTX 10 edition installs, and the hand-off from the downloaded launcher to
+//! the installed one.
+
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::{config::Config, gtx};
+
+/// The folder the wizard offers: the running launcher's own when `vodka.exe` is beside it
+/// (the zip was extracted there), else `%LOCALAPPDATA%\VODKA-GTX10`.
+pub fn default_install_dir(running_exe: &Path) -> PathBuf {
+    let beside = running_exe.parent().unwrap_or(Path::new(""));
+    if beside.join("vodka.exe").is_file() {
+        return beside.to_owned();
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| beside.to_owned())
+        .join(gtx::INSTALL_FOLDER)
+}
+
+/// Lower-case path text ending in a separator, to compare folders by prefix.
+fn folder_key(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    text
+}
+
+/// Refuses a folder the engine cannot run from or should not live in, then creates it and
+/// checks it can be written to. The messages are the UI's English sources.
+pub fn check_install_dir(dir: &Path, game_dir: &Path) -> Result<()> {
+    ensure!(dir.is_absolute(), "Choose a full folder path, with its drive letter.");
+    ensure!(
+        !dir.to_string_lossy().contains(['[', ']', '`']),
+        "vodka.exe cannot start from a path with [, ] or `. Choose another folder."
+    );
+    let program_files = dir.components().any(|part| match part {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            name.eq_ignore_ascii_case("Program Files") || name.eq_ignore_ascii_case("Program Files (x86)")
+        }
+        _ => false,
+    });
+    ensure!(
+        !program_files,
+        "Program Files needs administrator rights. Choose another folder, such as C:\\Games\\VODKA-GTX10."
+    );
+    if !game_dir.as_os_str().is_empty() {
+        let (install, game) = (folder_key(dir), folder_key(game_dir));
+        ensure!(!install.starts_with(&game), "The install folder cannot be the game folder or inside it.");
+        ensure!(!game.starts_with(&install), "The game folder cannot be inside the install folder.");
+    }
+    let writable = fs::create_dir_all(dir).is_ok() && {
+        let probe = dir.join("write-test.tmp");
+        let written = fs::write(&probe, b"").is_ok();
+        let _ = fs::remove_file(&probe);
+        written
+    };
+    if !writable {
+        bail!("Windows does not let this folder be written to. Choose a folder of your own, such as C:\\Games\\VODKA-GTX10.");
+    }
+    Ok(())
+}
+
+/// The installed launcher's config: everything in `install_dir`, the game as chosen,
+/// Series S at 1920x1080, and the wizard resuming at the components step.
+pub fn installed_config(install_dir: &Path, game_dir: &Path, language: &str) -> Config {
+    let mut cfg = Config::default();
+    cfg.paths.game_dir = game_dir.to_owned();
+    cfg.paths.larp_exe = install_dir.join("vodka.exe");
+    cfg.paths.data_dir = install_dir.join("data");
+    cfg.paths.cache_dir = install_dir.join("cache");
+    cfg.launch.console = "series-s".into();
+    cfg.launch.resolution = "1920x1080".into();
+    cfg.language = language.into();
+    cfg.wizard.step = "components".into();
+    cfg.wizard.install_dir = install_dir.to_owned();
+    cfg
+}
+
+/// The installed launcher, when this config names an install that has one and it is
+/// not the launcher running now.
+pub fn existing_install(cfg: &Config) -> Option<PathBuf> {
+    if cfg.wizard.install_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let target = cfg.wizard.install_dir.join(gtx::LAUNCHER_EXE);
+    if !target.is_file() {
+        return None;
+    }
+    let running = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok();
+    let same = running.is_some_and(|exe| target.canonicalize().is_ok_and(|t| t == exe));
+    (!same).then_some(target)
+}
+
+/// Desktop and Start menu shortcuts to `target`. The path reaches PowerShell in the
+/// environment, never inside the script's text, so no character in it needs quoting.
+pub fn create_shortcuts(target: &Path) -> Result<()> {
+    let status = shortcut_command(target)
+        .status()
+        .context("Starting PowerShell to create the shortcuts")?;
+    ensure!(status.success(), "PowerShell could not create the shortcuts");
+    Ok(())
+}
+
+const SHORTCUT_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+$target = $env:VODKA_TARGET; $shell = New-Object -ComObject WScript.Shell; \
+foreach ($folder in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) { \
+$link = $shell.CreateShortcut((Join-Path $folder 'VODKA GTX 10.lnk')); \
+$link.TargetPath = $target; $link.WorkingDirectory = Split-Path -Parent $target; $link.Save() }";
+
+fn shortcut_command(target: &Path) -> Command {
+    let mut command = crate::process::command("powershell.exe");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", SHORTCUT_SCRIPT])
+        .env("VODKA_TARGET", target);
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn accented_folder_with_spaces_is_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        let dir = temp.path().join("João").join("VODKA GTX10");
+        check_install_dir(&dir, &game).unwrap();
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn brackets_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(check_install_dir(&temp.path().join("a[1]"), &temp.path().join("game")).is_err());
+    }
+
+    #[test]
+    fn install_inside_the_game_or_around_it_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        assert!(check_install_dir(&game.join("sub"), &game).is_err());
+        assert!(check_install_dir(&game, &game).is_err());
+        let parent = temp.path().join("parent");
+        let inner_game = parent.join("game");
+        fs::create_dir_all(&inner_game).unwrap();
+        assert!(check_install_dir(&parent, &inner_game).is_err());
+    }
+
+    #[test]
+    fn installed_config_points_at_the_install_folder() {
+        let cfg = installed_config(Path::new(r"C:\VODKA-GTX10"), Path::new(r"D:\Game"), "pt-BR");
+        assert!(cfg.paths.larp_exe.ends_with("vodka.exe"));
+        assert_eq!(cfg.paths.data_dir, Path::new(r"C:\VODKA-GTX10\data"));
+        assert_eq!(cfg.paths.game_dir, Path::new(r"D:\Game"));
+        assert_eq!(cfg.wizard.step, "components");
+        assert_eq!(cfg.wizard.install_dir, Path::new(r"C:\VODKA-GTX10"));
+        assert_eq!(cfg.launch.console, "series-s");
+        assert_eq!(cfg.launch.resolution, "1920x1080");
+        assert_eq!(cfg.language, "pt-BR");
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn existing_install_needs_the_installed_launcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        assert_eq!(existing_install(&cfg), None);
+        cfg.wizard.install_dir = temp.path().to_owned();
+        assert_eq!(existing_install(&cfg), None);
+        fs::write(temp.path().join(crate::gtx::LAUNCHER_EXE), b"").unwrap();
+        assert_eq!(existing_install(&cfg), Some(temp.path().join(crate::gtx::LAUNCHER_EXE)));
+    }
+
+    #[test]
+    fn shortcut_path_travels_in_the_environment() {
+        let target = Path::new(r"C:\Users\João\VODKA GTX10\VODKA-GTX10.exe");
+        let command = shortcut_command(target);
+        let env: Vec<_> = command.get_envs().collect();
+        assert!(env.iter().any(|(k, v)| *k == "VODKA_TARGET" && *v == Some(target.as_os_str())));
+        assert!(command.get_args().all(|arg| !arg.to_string_lossy().contains("João")));
+    }
+}

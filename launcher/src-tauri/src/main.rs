@@ -6,6 +6,7 @@ mod game;
 mod gpu;
 mod gtx;
 mod hardware;
+mod install;
 mod pccheck;
 mod pcsetup;
 mod process;
@@ -237,6 +238,82 @@ async fn check_update() -> Reply<updater::UpdateInfo> {
         .map_err(|error| error.to_string())?
 }
 
+/// The wizard's engine step: the folder it offers first.
+#[tauri::command]
+fn default_install_dir() -> Reply<PathBuf> {
+    reply(
+        std::env::current_exe()
+            .context("Locating the launcher")
+            .map(|exe| install::default_install_dir(&exe)),
+    )
+}
+
+#[tauri::command]
+fn check_install_dir(dir: PathBuf, game_dir: PathBuf) -> Reply<()> {
+    reply(install::check_install_dir(&dir, &game_dir))
+}
+
+/// Downloads, checks and installs the engine into `install_dir` (also Repair's engine part).
+#[tauri::command]
+async fn install_engine(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    install_dir: PathBuf,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(!state.runner.busy(), "Stop the game before installing the engine");
+            updater::install_engine(&app, &install_dir)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Ends the engine step: the installed launcher's config, shortcuts, and a restart from
+/// the install folder, where the wizard goes on at the components step.
+#[tauri::command]
+fn finish_install(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    install_dir: PathBuf,
+    game_dir: PathBuf,
+    language: String,
+) -> Reply<()> {
+    reply((|| {
+        let _settings = state.settings_io.lock().unwrap();
+        install::installed_config(&install_dir, &game_dir, &language).save(&install_dir)?;
+        // The launcher that started from elsewhere (Downloads) remembers the install, so
+        // opening it again opens the installed one.
+        if state.base != install_dir {
+            let mut here = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            here.wizard.install_dir = install_dir.clone();
+            here.language = language.clone();
+            let _ = here.save(&state.base);
+        }
+        let installed = install_dir.join(gtx::LAUNCHER_EXE);
+        let target = if installed.is_file() {
+            installed
+        } else {
+            std::env::current_exe().context("Locating the launcher")?
+        };
+        if let Err(error) = install::create_shortcuts(&target) {
+            eprintln!("shortcuts: {error:#}");
+        }
+        process::command(&target)
+            .current_dir(&install_dir)
+            .spawn()
+            .with_context(|| format!("Starting {}", target.display()))?;
+        app.exit(0);
+        Ok(())
+    })())
+}
+
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
@@ -352,17 +429,23 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| dir.join("launcher-config.json").is_file());
-            let base = if let Some(dir) = portable {
-                dir
-            } else if user_data.is_dir() {
-                user_data.join("larp-launcher")
-            } else {
-                app.path().app_config_dir()?
+            let base = match portable {
+                Some(dir) => dir,
+                None => {
+                    let base = app.path().app_config_dir()?;
+                    // Opened again from where it was downloaded: open the installed one.
+                    if let Some(installed) = Config::load(&base).ok().as_ref().and_then(install::existing_install) {
+                        let dir = installed.parent().map(Path::to_owned).unwrap_or_default();
+                        if process::command(&installed).current_dir(dir).spawn().is_ok() {
+                            std::process::exit(0);
+                        }
+                    }
+                    base
+                }
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
@@ -388,6 +471,10 @@ fn main() {
             hardware_info,
             pc_check,
             inspect_game,
+            default_install_dir,
+            check_install_dir,
+            install_engine,
+            finish_install,
             check_path,
             save_config,
             load_settings,
