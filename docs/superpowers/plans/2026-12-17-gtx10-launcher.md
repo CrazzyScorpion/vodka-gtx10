@@ -53,7 +53,7 @@ O `updater` passa a apontar para o fork e sabe instalar o motor do zero. O front
 
 ---
 
-### Tarefa 1: Paridade do cache de shaders (experimento antes de construir)
+### Task 1: Paridade do cache de shaders (experimento antes de construir)
 
 Este é o maior risco do desenho. A tarefa decide se o passo 6 funciona como planejado. Ela não gera código.
 
@@ -86,7 +86,7 @@ Este é o maior risco do desenho. A tarefa decide se o passo 6 funciona como pla
   - **Se não bateu:** PARE. Use superpowers:systematic-debugging. Descubra qual variável ou argumento muda a chave de cache, por exemplo `--console` ou `LARP_RT`, e acrescente essa variável ao ramo `Kind::Shaders` de `prepare_command` como primeiro passo da Tarefa 8. Não siga para a Tarefa 9 sem paridade.
 - [ ] **Passo 5: Commit do spec atualizado.** Mensagem: `docs: record prepare-shaders cache parity on GTX 1080`.
 
-### Tarefa 2: Identidade da edição GTX
+### Task 2: Identidade da edição GTX
 
 **Arquivos:**
 - Criar: `launcher/src-tauri/src/gtx.rs`.
@@ -132,7 +132,7 @@ assert!(!is_launcher_exe(Path::new(r"C:\x\vodka.exe")));
 - [ ] **Passo 4:** rode o mesmo teste. Esperado: PASSA. Rode `cargo test` completo. Esperado: tudo passa.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: GTX 10 edition identity`.
 
-### Tarefa 3: Atualizador do fork e instalação do motor do zero
+### Task 3: Atualizador do fork e instalação do motor do zero
 
 **Arquivos:**
 - Modificar: `launcher/src-tauri/src/updater.rs`.
@@ -187,7 +187,7 @@ Mais dois testes, com um zip montado num tempdir contendo `vodka.exe` (`b"engine
 - [ ] **Passo 4:** rode `cargo test`. Esperado: tudo passa. O teste antigo `mirror_release_is_usable` é removido junto com o mirror.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: update from the GTX 10 fork and install the engine from scratch`.
 
-### Tarefa 4: Placa, driver e verificação do PC
+### Task 4: Placa, driver e verificação do PC
 
 **Arquivos:**
 - Criar: `launcher/src-tauri/src/gpu.rs` e `launcher/src-tauri/src/pccheck.rs`.
@@ -249,7 +249,7 @@ assert_eq!(nvidia_driver([32, 0, 15, 8278]), "582.78");
 - [ ] **Passo 4:** rode os testes. Esperado: PASSAM.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: classify GTX cards and check the PC for the wizard`.
 
-### Tarefa 5: Validação da pasta do jogo
+### Task 5: Validação da pasta do jogo
 
 **Arquivos:**
 - Criar: `launcher/src-tauri/src/game.rs`.
@@ -285,7 +285,7 @@ assert_eq!(nvidia_driver([32, 0, 15, 8278]), "582.78");
 - [ ] **Passo 4:** rode os testes. Esperado: PASSAM.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: validate the game folder from MicrosoftGame.config`.
 
-### Tarefa 6: Pasta de instalação, entrega para a instalação e atalhos
+### Task 6: Pasta de instalação, entrega para a instalação e atalhos
 
 **Arquivos:**
 - Criar: `launcher/src-tauri/src/install.rs`.
@@ -335,7 +335,7 @@ assert_eq!(nvidia_driver([32, 0, 15, 8278]), "582.78");
 - [ ] **Passo 4:** rode os testes. Esperado: PASSAM.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: install folder, hand-off to the installed launcher and shortcuts`.
 
-### Tarefa 7: Só os componentes de GTX e os ajustes testados
+### Task 7: Só os componentes de GTX e os ajustes testados
 
 **Arquivos:**
 - Modificar: `launcher/src-tauri/src/runtimes.rs`.
@@ -364,7 +364,7 @@ assert_eq!(nvidia_driver([32, 0, 15, 8278]), "582.78");
 - [ ] **Passo 4:** rode os testes. Esperado: PASSAM.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: GTX runtimes only, and the settings tested on a GTX 1080`.
 
-### Tarefa 8: Carimbo da compilação, relatório, backup e reparo
+### Task 8: Carimbo da compilação, relatório, backup e reparo
 
 **Arquivos:**
 - Criar: `launcher/src-tauri/src/report.rs` e `launcher/src-tauri/src/backup.rs`.
@@ -402,7 +402,7 @@ assert_eq!(nvidia_driver([32, 0, 15, 8278]), "582.78");
 - [ ] **Passo 4:** rode os testes. Esperado: PASSAM.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: shader stamp, report, save backups and repair`.
 
-### Tarefa 9: Regra de avanço do assistente (TypeScript puro)
+### Task 9: Regra de avanço do assistente (TypeScript puro)
 
 **Arquivos:**
 - Criar: `launcher/src/wizard-steps.ts` e `launcher/src/wizard-steps.test.ts`.
@@ -437,7 +437,7 @@ assert.equal(firstPending(ok), 'play')
 - [ ] **Passo 4:** rode o mesmo comando. Esperado: PASSA. Rode também `corepack pnpm --dir launcher build`. Esperado: o `tsc` passa.
 - [ ] **Passo 5: Commit.** Mensagem: `launcher: wizard step rules`.
 
-### Tarefa 10: Tela do assistente e entrada no `main.ts`
+### Task 10: Tela do assistente e entrada no `main.ts`
 
 **Arquivos:**
 - Criar: `launcher/src/wizard.ts`.
@@ -480,7 +480,7 @@ assert.equal(firstPending(ok), 'play')
   - fechar e abrir de novo retoma no passo pendente.
 - [ ] **Passo 3: Commit.** Mensagem: `launcher: setup wizard`.
 
-### Tarefa 11: Corte do que é de RTX e tela normal da GTX
+### Task 11: Corte do que é de RTX e tela normal da GTX
 
 **Arquivos:**
 - Modificar:
@@ -514,7 +514,7 @@ assert.equal(firstPending(ok), 'play')
 - [ ] **Passo 3:** rode o build e o `cargo test`. Esperado: PASSAM.
 - [ ] **Passo 4: Commit.** Mensagem: `launcher: GTX main screen, without RTX-only features`.
 
-### Tarefa 12: Traduções pt-BR
+### Task 12: Traduções pt-BR
 
 **Arquivos:**
 - Criar: `launcher/src/locales/gtx.ts`, com `export const gtxPtBR: Record<string, string>`.
@@ -525,7 +525,7 @@ assert.equal(firstPending(ok), 'play')
 - [ ] **Passo 3: Verificar.** Abra o `tauri dev` com `language = pt-BR` e confira que o assistente não mostra nenhuma frase em inglês.
 - [ ] **Passo 4: Commit.** Mensagem: `launcher: Brazilian Portuguese for the GTX 10 wizard`.
 
-### Tarefa 13: Empacotamento do release
+### Task 13: Empacotamento do release
 
 **Arquivos:**
 - Criar: `scripts/package-gtx10.ps1`.
@@ -554,7 +554,7 @@ assert.equal(firstPending(ok), 'play')
 - [ ] **Passo 2:** confira os hashes com `Get-FileHash` e compare com o `SHA256SUMS.txt`. Esperado: são iguais.
 - [ ] **Passo 3: Commit** do script e dos READMEs. Mensagem: `release: package the GTX 10 launcher with the gtx10.1 engine`.
 
-### Tarefa 14: Teste de ponta a ponta nesta GTX 1080
+### Task 14: Teste de ponta a ponta nesta GTX 1080
 
 Sem código. Segue o caminho de quem baixou só o launcher, usando o release local.
 
@@ -579,7 +579,7 @@ Sem código. Segue o caminho de quem baixou só o launcher, usando o release loc
   - o reparo cria `backups\data-*`.
 - [ ] **Passo 5: Registrar.** Anote o resultado no spec. Se houver falha, volte à tarefa dona com superpowers:systematic-debugging.
 
-### Tarefa 15: Publicar `v0.5.5-gtx10.2`
+### Task 15: Publicar `v0.5.5-gtx10.2`
 
 Este passo é público. Confirme com o usuário antes de executá-lo.
 
