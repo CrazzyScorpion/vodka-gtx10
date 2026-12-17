@@ -99,8 +99,8 @@ Daí em diante, a pasta base do launcher é essa. Saves (`data\`), cache e logs 
 | 1. PC | Detecta a placa:<br>• GTX 10, GT 1030, TITAN X/Xp e Quadro P: ok.<br>• GTX 16: aviso "não testada".<br>• RTX: recomenda o VODKA oficial, mas permite seguir.<br>• GTX 900 ou anterior, AMD e Intel: bloqueia.<br>Confere também:<br>• driver;<br>• VRAM e RAM;<br>• espaço livre: motor, componentes e cache de cerca de 2 GB, valor a medir;<br>• AVX2;<br>• Visual C++, com link oficial se faltar.<br>Em PC com duas placas, grava a preferência de alto desempenho para o `vodka.exe`. | Nenhum item bloqueante |
 | 2. Jogo | A pessoa escolhe a pasta. O launcher:<br>• lê o `MicrosoftGame.config` (lista de executáveis, `Scarlett`, recusa o de PC, `TitleId`), como o `start-gtx10.ps1`;<br>• mostra o executável e o ID encontrados;<br>• recusa a pasta se ela for o local de instalação ou estiver dentro dele. | Jogo válido |
 | 3. Motor | Escolhe a pasta de instalação e baixa `vodka-gtx10-win64.zip` do release mais recente, com SHA-256 do `SHA256SUMS.txt`. Barra de download. Se já houver motor verificado, pula. | Motor instalado |
-| 4. Componentes | D3D12 Agility 1.620.2, SDL3, FSR e XeSS, com tamanho e licença de cada um. Os quatro vêm marcados. O XeSS pode ser desmarcado. | Os obrigatórios instalados |
-| 5. Ajustes | Escreve uma única vez o `settings.ini` testado na GTX 1080, o mesmo do `start-gtx10.ps1`: FSR desempenho, geração 2×, texturas um nível abaixo, sombras e reflexos baixos, 60 FPS. Nunca sobrescreve um arquivo que já existe. Mostra os ajustes principais para mudar ali mesmo: resolução, upscaler (FSR ou XeSS), modo e geração de quadros. | Sempre |
+| 4. Componentes | D3D12 Agility 1.620.2, SDL3, FSR e XeSS, com tamanho e licença de cada um. Os quatro são obrigatórios: o XeSS é o upscaler padrão. | Os quatro instalados |
+| 5. Ajustes | Escreve uma única vez o `settings.ini` do `start-gtx10.ps1` (texturas um nível abaixo, sombras e reflexos baixos, 60 FPS), mas com **XeSS em qualidade como upscaler e geração de quadros 2× por padrão**, a pedido do usuário em 17/12/2026. O gerador fica no FSR, o único medido nesta placa. Se o FSR não gerar quadros sobre o XeSS, passa para o XeSS FG; a Tarefa 1 do plano verifica. Nunca sobrescreve um arquivo que já existe. Mostra os ajustes principais para mudar ali mesmo: resolução, upscaler (FSR ou XeSS), modo e geração de quadros. | Sempre |
 | 6. Shaders | Roda `vodka.exe prepare-shaders <jogo> --pipelines` com os mesmos ambiente, pastas e console do Jogar. Mostra:<br>• progresso;<br>• tempo estimado;<br>• aviso de que o PC fica ocupado.<br>Tem botão Cancelar. Grava a versão do driver e do motor usados. | Compilação concluída, ou "Pular" com o aviso de que a primeira abertura vai demorar |
 | 7. Jogar | Resumo do que foi instalado e botão **Jogar**, que abre como Series S, na resolução escolhida, com `-skipToIIS`. | — |
 
@@ -130,7 +130,8 @@ Ficam registradas para o usuário conferir:
    - Modo de Desenvolvedor: o motor deste código não tem a opção de trabalho de fundo desligado;
    - os 83 shaders de compute experimentais;
    - os ajustes de janelas de malha, que o motor `.1` já fixa por padrão.
-7. PT-BR e inglês completos. Os outros idiomas que o launcher já tem caem no inglês nas frases novas.
+7. Gerador de quadros padrão: FSR, sobre o upscaler XeSS. O usuário pediu 2× sem dizer o gerador, e o FSR 2× é o que já rodou na GTX 1080.
+8. PT-BR e inglês completos. Os outros idiomas que o launcher já tem caem no inglês nas frases novas.
 
 ## Para quem for construir
 
