@@ -145,6 +145,20 @@ Motor do `v0.5.5-gtx10.1`, CPU de 12 threads, 31 GB de RAM.
 - `data\` ficou com 2 MB.
 - O log mostra o XeSS como upscaler (1280x720 para 1920x1080, escala 1,5×) e "FSR frame generation: on … (2x)". Por isso o gerador continua FSR. A geração de quadros só roda com o mundo na tela, e o teste parou na tela inicial: ver quadros gerados fica para o teste de ponta a ponta (Tarefa 14).
 
+### Ponta a ponta na GTX 1080 em 17/12/2026 (Tarefa 14 do plano)
+
+O `VODKA-GTX10.exe` do pacote (`dist\gtx10`), copiado sozinho para uma pasta `Downloads` de teste, com `VODKA_GTX10_LOCAL_RELEASE` apontando para o release local. Windows em português, então o assistente abriu em pt-BR. As duas escolhas de pasta (o jogo real e a instalação em `scratchpad\e2e\Instalação GTX`, com acento e espaço) vieram de um `launcher-config.json` semeado, porque os diálogos nativos de pasta não podem ser controlados pela automação.
+
+- **Este PC:** tudo verde (GTX 1080, 7,9 GB de vídeo, driver 582.78, 31,8 GB de RAM, AVX2, Visual C++ instalado).
+- **Motor:** instalou a partir do zip local, com o SHA-256 conferido, e reabriu a partir de `Instalação GTX\VODKA-GTX10.exe`. Os atalhos "VODKA GTX 10" apareceram na Área de Trabalho e no menu Iniciar, apontando para o caminho com acento (apagados depois).
+- **Componentes:** "Baixar todos" baixou dos fabricantes e verificou Agility SDK, SDL3, FSR e XeSS.
+- **Configurações:** gravou o `settings.ini` novo com `upscaler = xess`, `upscaler_mode = quality`, `frame_generation = 2x` e `frame_generator = fsr`.
+- **Shaders:** cerca de 5 minutos, como na Tarefa 1: 25.753 traduzidos e 3.326 pulados; o cache ficou com 858 MB. O carimbo foi salvo com o driver 582.78.
+- **Jogar:** sem tradução em massa. Em 34 s o jogo criou 60.619 pipelines e chegou à tela inicial a 60 FPS. O log mostra o XeSS (1280x720 para 1920x1080) e "FSR frame generation: on … (2x)". O botão Parar fechou o jogo.
+- **Reabrir pelo exe baixado:** ele abriu a instalação existente, já na tela normal, sem reinstalar.
+- **Manutenção:** "Gerar um relatório" criou o zip na Área de Trabalho com 55 marcas `%USERPROFILE%` e nenhum `C:\Users\<nome>`. "Reparar a instalação" terminou com o aviso de sucesso e criou `backups\data-20261217-165353\7952987A`. Com `wizard.shaders.driver` trocado para 581.57, a tela normal mostrou o aviso do driver com o botão "Compilar agora".
+- **Ainda sem prova visual:** quadros gerados pelo FSR em cima do XeSS. A tela inicial não chama o upscaler, então o FSR não gera quadros nela (as apresentações ficaram em 16,7 ms, com limite de 60). No código, o despacho do XeSS entrega profundidade e vetores de movimento à geração de quadros (`dlss.rs`, `dlssfg::dispatched`), como o do FSR. A confirmação fica para a primeira partida no mundo, com o F9 mostrando a taxa de quadros.
+
 ### Ainda em aberto
 
 - Decidir quais ajustes do jogo e verificações do PC Setup ficam visíveis em GTX. Critério: esconder o que não roda nesta placa (DLSS e RT) e manter o resto.
