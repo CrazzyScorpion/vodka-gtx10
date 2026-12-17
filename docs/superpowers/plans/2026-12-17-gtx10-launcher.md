@@ -32,7 +32,8 @@ O `updater` passa a apontar para o fork e sabe instalar o motor do zero. O front
 - O motor é idêntico ao do `v0.5.5-gtx10.1`: zip com SHA-256 `0b445bab313e8a2f9f767f9200e137da714e0457abc64fa75cb6fa093691c800`.
 - Identificador Tauri: `io.github.crazzyscorpion.vodka-gtx10`. Nome do produto: `VODKA GTX 10`.
 - Pasta de instalação padrão: `%LOCALAPPDATA%\VODKA-GTX10`.
-- Componentes: `agility`, `sdl`, `fsr` e `xess`. DLSS, DLSS-RR, DLSS-INT8, Streamline e MFG saem.
+- Componentes: `agility`, `sdl`, `fsr` e `xess`, todos obrigatórios. DLSS, DLSS-RR, DLSS-INT8, Streamline e MFG saem.
+- Ajustes padrão de imagem (pedido do usuário): `upscaler = xess`, `upscaler_mode = quality`, `frame_generation = 2x`, `frame_generator = fsr`. O gerador só muda para `xess` se a Tarefa 1 mostrar que o FSR não gera quadros sobre o XeSS.
 - Jogo: a pasta tem `game_scarlett_master.exe` e um `MicrosoftGame.config` que não é da versão PC. ID do título `7952987A`.
 - O jogo abre como `--console series-s`, resolução `1920x1080` por padrão, com `-skipToIIS`.
 - Nada pede administrador fora das correções opcionais que já existem no PC Setup.
@@ -60,9 +61,10 @@ Este é o maior risco do desenho. A tarefa decide se o passo 6 funciona como pla
 
 - [ ] **Passo 1: Montar o motor numa pasta descartável.**
   1. Extraia `scratchpad\rel-gtx10.1\vodka-gtx10-win64.zip`, já baixado e conferido, para `parity\engine\`.
-  2. Rode `.\scripts\get-runtimes.ps1 -Destination <parity\engine> -Components D3D12,FSR,SDL3` a partir de `parity\engine`.
+  2. Rode `.\scripts\get-runtimes.ps1 -Destination <parity\engine> -Components D3D12,FSR,XeSS,SDL3` a partir de `parity\engine`.
+  3. Grave em `parity\data\7952987A\settings.ini` o preset do `start-gtx10.ps1`, com as quatro linhas de imagem trocadas pelas das Restrições globais.
 
-  Esperado: os arquivos `D3D12\D3D12Core.dll`, `fsr\amd_fidelityfx_loader_dx12.dll` e `SDL3.dll` existem.
+  Esperado: os arquivos `D3D12\D3D12Core.dll`, `fsr\amd_fidelityfx_loader_dx12.dll`, `xess\libxess.dll` e `SDL3.dll` existem.
 - [ ] **Passo 2: Compilar como o launcher compila.**
   1. Defina só `LARP_LOG=info`, `NO_COLOR=1`, `LARP_GAME_DIR=<jogo>`, `LARP_CACHE_DIR=parity\cache` e `LARP_SHADER_REPLACE=parity\engine\shader-replace`. São as variáveis de `Kind::Shaders` em `launcher/src-tauri/src/process.rs`, função `prepare_command`.
   2. Rode `parity\engine\vodka.exe prepare-shaders <jogo> --pipelines > parity\prepare.log`.
@@ -71,11 +73,11 @@ Este é o maior risco do desenho. A tarefa decide se o passo 6 funciona como pla
 
   Esperado: código de saída 0 e uma última linha `prepared N/N`. Anote a duração.
 - [ ] **Passo 3: Abrir o jogo com o mesmo cache.**
-  1. Rode o jogo com o ambiente do `start-gtx10.ps1`, nas linhas 220–227 do script, e `LARP_DATA_DIR=parity\data`.
-  2. Feche quando a tela inicial aparecer.
+  1. Rode o jogo com o ambiente do `start-gtx10.ps1`, nas linhas 220–227 do script, mais `LARP_DATA_DIR=parity\data` e `LARP_XESS_PATH=parity\engine\xess`.
+  2. Entre no jogo até aparecer imagem de jogo, sem ser só o menu, e feche.
   3. Salve o stderr em `parity\play.log`.
 
-  Esperado: o `play.log` não mostra tradução em massa. Compare as contagens de `programs N translated of M`: N deve ficar perto de zero e bem abaixo do total do `prepare.log`. A tela inicial deve chegar em minutos, não em ~20.
+  Esperado: o `play.log` não mostra tradução em massa. Compare as contagens de `programs N translated of M`: N deve ficar perto de zero e bem abaixo do total do `prepare.log`. A tela inicial deve chegar em minutos, não em ~20. O log deve mostrar o XeSS como upscaler, em escala de qualidade, e a geração de quadros 2× ativa.
 - [ ] **Passo 4: Registrar o resultado.**
   - **Se bateu:** anote no fim do spec, em "Para quem for construir":
     - a duração;
@@ -342,14 +344,20 @@ assert_eq!(nvidia_driver([32, 0, 15, 8278]), "582.78");
 **Interfaces:**
 - Produz:
   - `runtimes::list` e `runtimes::install(app, root, None)` passam a cobrir só `agility`, `sdl`, `fsr` e `xess`. Os outros `Package` saem de `PACKAGES`.
-  - `Status` ganha `pub required: bool`. Só o `xess` tem `false`.
-  - `pub const TESTED_SETTINGS: &str`. É o texto do here-string `$preset` de `scripts/start-gtx10.ps1`, linhas 182–209, copiado sem mudança, exceto a primeira linha, que passa a ser `; Written once by the VODKA GTX 10 launcher: the settings tested on a GTX 1080 (Series S profile).`.
+  - `Status` ganha `pub required: bool`, `true` nos quatro. O campo fica para componentes opcionais no futuro.
+  - `pub const TESTED_SETTINGS: &str`. É o texto do here-string `$preset` de `scripts/start-gtx10.ps1`, linhas 182–209, com quatro mudanças:
+    - a primeira linha passa a ser `; Written once by the VODKA GTX 10 launcher: Series S profile, XeSS quality and 2x frame generation.`;
+    - `upscaler = xess`;
+    - `upscaler_mode = quality`;
+    - `frame_generator` com o valor que a Tarefa 1 confirmou (`fsr` por padrão).
+
+    `frame_generation = 2x` e as demais linhas ficam como estão.
   - `pub fn write_tested_settings(data_dir: &Path) -> Result<bool>`. Grava `data_dir\7952987A\settings.ini` com CRLF e UTF-8 sem BOM, só quando o arquivo não existe. Devolve `true` quando gravou.
   - Comando Tauri `apply_tested_settings(data_dir) -> Reply<bool>`.
 
 - [ ] **Passo 1: Testes que falham.**
-  - `list(None)` devolve os ids `["agility","sdl","fsr","xess"]`, e `required` é `[true,true,true,false]`.
-  - Num tempdir, `write_tested_settings` devolve `true`, e o arquivo contém `"upscaler = fsr\r\n"` e `"frame_generation = 2x\r\n"`.
+  - `list(None)` devolve os ids `["agility","sdl","fsr","xess"]`, e `required` é `[true,true,true,true]`.
+  - Num tempdir, `write_tested_settings` devolve `true`, e o arquivo contém `"upscaler = xess\r\n"`, `"upscaler_mode = quality\r\n"` e `"frame_generation = 2x\r\n"`, e não contém `"upscaler = fsr"`.
   - Com um arquivo que já existe, contendo `"x"`, a função devolve `false` e o conteúdo continua `"x"`.
 - [ ] **Passo 2:** rode os testes. Esperado: FALHAM.
 - [ ] **Passo 3: Implementar.**
@@ -456,7 +464,7 @@ assert.equal(firstPending(ok), 'play')
     3. Chama `install_engine`, com barra de progresso.
     4. Chama `finish_install`. O processo reinicia e retoma em `components`.
   - **Componentes:** mostra o tamanho e a licença de cada um e o botão **Baixar tudo**.
-  - **Ajustes:** chama `apply_tested_settings`. Mostra resolução, upscaler (FSR ou XeSS), modo e geração de quadros, reaproveitando `renderResolutionSelectHtml` e `renderUpscalerModeSelectHtml`, que precisam ser exportadas.
+  - **Ajustes:** chama `apply_tested_settings`. Mostra resolução, upscaler (XeSS selecionado; FSR como opção), modo (qualidade selecionado) e geração de quadros (2× selecionado), reaproveitando `renderResolutionSelectHtml` e `renderUpscalerModeSelectHtml`, que precisam ser exportadas.
   - **Shaders:** mostra progresso X de Y por `process-status`, tempo estimado (decorrido × restante / feito, depois de 2% concluídos), **Cancelar** e **Pular**, que marca `shaders_skipped`. Ao terminar, chama `shader_stamp` e grava `cfg.wizard.shaders`.
   - **Jogar:** mostra o resumo e o botão **Jogar**.
 
