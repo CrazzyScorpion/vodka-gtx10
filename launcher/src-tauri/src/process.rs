@@ -963,11 +963,11 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             } else if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("larp-image-") {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                "Crash (0xC0000005 access violation): Try turning off Frame Generation in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
             }
         }
         0x887A_0005 | 0x887A_0006 => {
@@ -1032,9 +1032,9 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
-        "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+        "It came from Frame Generation: turn it off and update your NVIDIA driver."
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
+        "Update your GPU driver, try with Frame Generation off, and click Play again. If it keeps happening, use Make a report on the Play page and attach it to an issue on GitHub."
     };
     message.push_str(hint);
     message

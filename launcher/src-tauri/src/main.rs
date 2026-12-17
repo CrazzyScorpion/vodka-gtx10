@@ -433,9 +433,10 @@ async fn repair(app: AppHandle, state: State<'_, Launcher>, config: Config) -> R
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
+    ("project", "https://github.com/CrazzyScorpion/vodka-gtx10"),
+    ("issues", "https://github.com/CrazzyScorpion/vodka-gtx10/issues"),
+    // Credit only: the VODKA this edition is built on.
+    ("upstream", "https://github.com/skuza-oss/vodka"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("vcredist", "https://aka.ms/vs/17/release/vc_redist.x64.exe"),
 ];

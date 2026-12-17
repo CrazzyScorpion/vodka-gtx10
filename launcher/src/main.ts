@@ -71,6 +71,7 @@ import type {
   SaveSource,
   SetupCheck,
   SettingsTab,
+  ShaderStamp,
   ShaderStats,
   SprintMode,
   StoredLogLine,
@@ -153,6 +154,10 @@ let savingCount = 0
 let saveFlashText = ''
 let saveFlashTimer: number | undefined
 let ready = false
+/** The driver or the engine changed since the shaders were built (`shader_stamp_stale`). */
+let shaderStale = false
+/** Repair or report running from the Play page. */
+let maintenanceBusy: 'repair' | 'report' | null = null
 let pathStates: Record<keyof Paths, PathCheckState> = {
   gameDir: { state: 'missing', detail: 'Checking…' },
   larpExe: { state: 'missing', detail: 'Checking…' },
@@ -294,30 +299,6 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
-function dlssFgStackState(): {
-  checked: boolean
-  dlssReady: boolean
-  streamlineReady: boolean
-  mfgReady: boolean
-  missingIds: string[]
-} {
-  if (!runtimesChecked || packages.length === 0) {
-    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
-  }
-  const ok = (id: string) => {
-    const p = packages.find(pkg => pkg.id === id)
-    return !!p && p.status !== 'Missing'
-  }
-  const dlssReady = ok('dlss')
-  const streamlineReady = ok('streamline')
-  const mfgReady = ok('mfg')
-  const missingIds: string[] = []
-  if (!dlssReady) missingIds.push('dlss')
-  if (!streamlineReady) missingIds.push('streamline')
-  if (!mfgReady) missingIds.push('mfg')
-  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
-}
-
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
   const up = settingValue('upscaler')
@@ -343,7 +324,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
+    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose FSR or XeSS.' }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
@@ -675,7 +656,7 @@ function getTopbarSubtitle(): string {
       const verified = packages.filter(p => p.status === 'Verified').length
       return runtimesChecked
         ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        : 'Signed runtimes'
     }
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
@@ -826,9 +807,6 @@ function updateChrome(): void {
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
-  }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
 }
 
@@ -1081,64 +1059,6 @@ function renderFirstRunSetup(): string {
     </section>`
 }
 
-function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
-  const stack = dlssFgStackState()
-  const fgVal = settingValue('frame_generation')
-  const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
-
-  if (!stack.checked) return ''
-
-  if (stack.streamlineReady && stack.mfgReady) {
-    const enabled = config.launch.useMfgUnlocker
-    return `
-      <div class="mfg-inline-bar">
-        <div class="mfg-inline-info">
-          <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
-          <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
-              enabled
-                ? usingDlssFg
-                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
-                : 'Installed but turned off'
-            }</span>
-          </span>
-        </div>
-        <div class="mfg-inline-actions">
-          ${
-            !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
-              : ''
-          }
-          <label class="switch" title="Toggle built-in MFG-Unlocker">
-            <input type="checkbox" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
-        </div>
-      </div>`
-  }
-
-  return `
-    <div class="mfg-inline-bar is-missing">
-      <div class="mfg-inline-info">
-        <span class="dot warn"></span>
-        <span>
-          <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
-        </span>
-      </div>
-      <div class="mfg-inline-actions">
-        <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>Install &amp; Unlock</span>
-        </button>
-      </div>
-    </div>`
-}
-
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
@@ -1216,8 +1136,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
-    ${renderXessBannerOnPlay()}
-    ${renderMfgBannerOnPlay()}`
+    ${renderXessBannerOnPlay()}`
 }
 
 function updateQuickGraphics(): void {
@@ -1308,6 +1227,8 @@ function renderPlay(): string {
           </dl>
         </div>
 
+      ${renderDriverNotice()}
+
       <section class="quick-card" aria-label="Quick graphics settings">
         <div class="section-head">
           <h2 class="section-title">Quick settings</h2>
@@ -1318,8 +1239,97 @@ function renderPlay(): string {
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>
 
+      ${renderMaintenance()}
+
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
     </div>`
+}
+
+function renderDriverNotice(): string {
+  if (!shaderStale) return ''
+  return `
+    <div class="callout" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <p class="callout-text">${esc(t('The NVIDIA driver or the engine changed since the shaders were built: the next start builds them again. Building them now is faster.'))}</p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" data-action="build-shaders-now">${esc(t('Build now'))}</button>
+      </div>
+    </div>`
+}
+
+function renderMaintenance(): string {
+  const busy = maintenanceBusy !== null
+  return `
+    <section class="quick-card" aria-label="${esc(t('Maintenance'))}">
+      <div class="section-head">
+        <h2 class="section-title">${esc(t('Maintenance'))}</h2>
+      </div>
+      <div class="maintenance-actions">
+        <button type="button" class="btn sm" data-action="repair-install"${busy ? ' disabled' : ''}>
+          ${icons.refresh}<span>${esc(maintenanceBusy === 'repair' ? t('Repairing…') : t('Repair installation'))}</span>
+        </button>
+        <button type="button" class="btn sm" data-action="make-report"${busy ? ' disabled' : ''}>
+          ${icons.upload}<span>${esc(t('Make a report'))}</span>
+        </button>
+      </div>
+      <p class="maintenance-note">${esc(t('Repair downloads the engine and any changed component again, after a backup of your saves. The report is a zip on the Desktop to attach to an issue; your Windows user name is taken out of it.'))}</p>
+    </section>`
+}
+
+async function repairInstall(): Promise<void> {
+  if (maintenanceBusy || isBusyProcess()) return
+  maintenanceBusy = 'repair'
+  setNotice(t('Repairing the installation…'))
+  if (tab === 'Play') renderPane()
+  try {
+    await invoke<void>('repair', { config })
+    setNotice(t('Repaired: the engine and the components are verified. Your saves were backed up in the backups folder.'))
+    void refreshRuntimes(false)
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    maintenanceBusy = null
+    if (tab === 'Play') renderPane()
+  }
+}
+
+async function makeReport(): Promise<void> {
+  if (maintenanceBusy) return
+  maintenanceBusy = 'report'
+  if (tab === 'Play') renderPane()
+  try {
+    const path = await invoke<string>('make_report', { config })
+    setNotice(t('Report saved on the Desktop: {0}', path.split(/[\\/]/).pop() ?? path))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    maintenanceBusy = null
+    if (tab === 'Play') renderPane()
+  }
+}
+
+async function refreshShaderStale(): Promise<void> {
+  try {
+    shaderStale = await invoke<boolean>('shader_stamp_stale', { config })
+  } catch {
+    shaderStale = false
+  }
+  if (tab === 'Play') renderPane()
+}
+
+/** Remembers the driver and engine the shaders were just built for. */
+async function recordShaderStamp(): Promise<void> {
+  try {
+    config.wizard.shaders = await invoke<ShaderStamp>('shader_stamp', { larpExe: config.paths.larpExe })
+    config.wizard.shadersSkipped = false
+    shaderStale = false
+    await saveConfig()
+    if (tab === 'Play') renderPane()
+  } catch {
+    // The stamp only drives the "driver changed" notice.
+  }
 }
 
 /* ============================================================================
@@ -1406,20 +1416,8 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
-  let extraAction = ''
-
-  if (field.key === 'useMfgUnlocker' && !dim.disabled) {
-    const stack = dlssFgStackState()
-    if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady) {
-        desc = 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
-      } else {
-        desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
-        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
-      }
-    }
-  }
+  const desc = dim.disabled && dim.offHint ? dim.offHint : field.description
+  const extraAction = ''
 
   if (field.control === 'dll') {
     const strVal = String(val ?? '')
@@ -1546,54 +1544,27 @@ function renderFieldByKey(key: string): string {
 }
 
 function renderUpscalingCallout(): string {
-  const nvidia = isNvidiaGpu()
-  const stack = dlssFgStackState()
-
-  if (!nvidia) {
-    return `
-      <div class="callout" role="note">
-        <div class="callout-body">
-          <span class="callout-icon">${icons.info}</span>
-          <p class="callout-text">
-            <strong>Recommended Setup:</strong> Enable <strong>FSR Quality</strong> and <strong>FSR 2× Frame Generation</strong> for smooth 60+ FPS on AMD and Intel GPUs.
-          </p>
-        </div>
-        <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply FSR 2× Setup</button>
-        </div>
-      </div>`
-  }
-
-  const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
   return `
     <div class="callout" role="note">
       <div class="callout-body">
-        <span class="callout-icon">${icons.spark}</span>
+        <span class="callout-icon">${icons.info}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          ${t('<strong>Tested on a GTX 1080:</strong> XeSS in quality mode with FSR 2× frame generation. DLSS needs an RTX card.')}
         </p>
       </div>
       <div class="callout-actions">
-        ${
-          needsInstall
-            ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install DLSS FG + MFG</span></button>`
-            : ''
-        }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        <button type="button" class="btn sm primary" data-action="apply-best-preset">${esc(t('Apply the tested setup'))}</button>
       </div>
     </div>`
 }
 
-function renderDlssRuntimeCallouts(): string {
+function renderRuntimeCallouts(): string {
   if (!runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
-    { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
-    { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
   ]
   const unavailable = !config.paths.larpExe
   const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
@@ -2194,7 +2165,7 @@ function drawSettingsTabContent(): void {
   if (settingsTab === 'upscaling') {
     host.innerHTML = `
       ${renderUpscalingCallout()}
-      ${renderDlssRuntimeCallouts()}
+      ${renderRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
     return
   }
@@ -2259,7 +2230,7 @@ function drawSettingsTabContent(): void {
 
   const engineHtml = filterKeys(advancedEngineFields, 'engine performance tuning')
   const overridesHtml =
-    filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') +
+    filterKeys(advancedOverrideFields, 'overrides entitlements') +
     (matches('shader replacements folder override', 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
 
   const advancedDefs = [...definitions.values()].filter(def => def.advanced)
@@ -2473,7 +2444,7 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">Verified Runtimes</span>
             <span class="readiness-pill">
               <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
               <span>${verifiedCount}/${packages.length || 8} Verified</span>
@@ -3072,7 +3043,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
-    setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
+    setNotice('Installed and verified the runtimes.')
   } catch (error) {
     setNotice(error, true)
     await refreshRuntimes(false)
@@ -3202,33 +3173,12 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 }
 
 function applyBestPreset(): void {
-  const nvidia = isNvidiaGpu()
-  if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
-    pendingSettingWrites.upscaler = 'dlss'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'dlss'
-    pendingSettingWrites.reflex = 'on'
-    values.upscaler = 'dlss'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'dlss'
-    values.reflex = 'on'
-    void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
-  } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
-    pendingSettingWrites.frame_generator = 'fsr'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
-    values.frame_generator = 'fsr'
-    void flushSettingWrites('FSR Quality + FSR FG 2×')
-  }
-  refreshSettingsViewPreservingFocus()
+  // The settings tested on a GTX 1080: XeSS quality upscaling, FSR 2× frame generation.
+  const tested: Values = { upscaler: 'xess', upscaler_mode: 'quality', frame_generation: '2x', frame_generator: 'fsr' }
+  Object.assign(pendingSettingWrites, tested)
+  Object.assign(values, tested)
+  void flushSettingWrites('XeSS Quality + FSR 2×')
+  renderPane()
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -3315,6 +3265,7 @@ let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
 
 /** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
+
 function recommendedPreset(): { console: string; texture: string } | null {
   const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
   if (gb <= 0) return null
@@ -3376,7 +3327,7 @@ async function applySetupFix(id: string): Promise<boolean> {
       }
       setupResults[id] = 'Recommended settings applied.'
     } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
+      await invoke<void>('open_link', { name: 'project' })
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
@@ -3598,15 +3549,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
-    case 'install-dlss-fg': {
-      const stack = dlssFgStackState()
-      const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
-      await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
-        applyBestPreset()
-      }
+    case 'build-shaders-now':
+      await launchProcess('shaders')
       break
-    }
+    case 'repair-install':
+      await repairInstall()
+      break
+    case 'make-report':
+      await makeReport()
+      break
     case 'reload-settings':
       await refreshSettings(true)
       break
@@ -3727,7 +3678,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (GitHub Releases of CrazzyScorpion/vodka-gtx10)
  * ============================================================================ */
 
 function drawUpdateUi(): void {
@@ -3742,10 +3693,10 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `VODKA v${updateInfo.latestVersion} is available — click to install`
+      railBtn.title = `VODKA GTX 10 v${updateInfo.latestVersion} is available — click to install`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `VODKA v${version} — check for updates (GitHub, mirror git.gtahub.st)`
+      railBtn.title = `VODKA GTX 10 v${version} — check for updates on GitHub`
     }
   }
 
@@ -4316,14 +4267,14 @@ function syncShellTranslations(): void {
     const labelEl = document.querySelector<HTMLElement>(`#tab-${item.id} .nav-label`)
     if (labelEl) labelEl.textContent = t(item.label)
   }
-  const fluxerTitle = document.querySelector<HTMLElement>('.rail-link.fluxer strong')
-  if (fluxerTitle) fluxerTitle.textContent = t('Join Fluxer')
-  const fluxerSub = document.querySelector<HTMLElement>('.rail-link.fluxer small')
-  if (fluxerSub) fluxerSub.textContent = t('VODKA community')
-  const kofiTitle = document.querySelector<HTMLElement>('.rail-link.kofi strong')
-  if (kofiTitle) kofiTitle.textContent = t('Support VODKA')
-  const kofiSub = document.querySelector<HTMLElement>('.rail-link.kofi small')
-  if (kofiSub) kofiSub.textContent = t('Buy me a Ko-fi')
+  const projectSub = document.querySelector<HTMLElement>('.rail-link.project small')
+  if (projectSub) projectSub.textContent = t('Project on GitHub')
+  const issuesTitle = document.querySelector<HTMLElement>('.rail-link.issues strong')
+  if (issuesTitle) issuesTitle.textContent = t('Report a problem')
+  const issuesSub = document.querySelector<HTMLElement>('.rail-link.issues small')
+  if (issuesSub) issuesSub.textContent = t('GitHub issues')
+  const credit = document.querySelector<HTMLElement>('.rail-credit')
+  if (credit) credit.textContent = t('Based on VODKA by skuza')
   const updateLabel = document.querySelector<HTMLElement>('#rail-update-btn .rail-update-label')
   if (updateLabel && !updateInfo?.updateAvailable && !updateInstalling) {
     updateLabel.textContent = t('Check updates')
@@ -4347,9 +4298,9 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="Launcher navigation">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA by skuza">
+          <div class="wordmark" data-tauri-drag-region aria-label="VODKA GTX 10">
             <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>by skuza</span>
+            <span class="wordmark-by" data-tauri-drag-region>GTX 10</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(
@@ -4368,16 +4319,17 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <div class="rail-links">
-              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="Join the VODKA server on Fluxer">
+              <button type="button" class="rail-link project" data-action="open-link" data-link="project" title="VODKA GTX 10 on GitHub">
+                <span class="rail-link-icon">${icons.brand}</span>
+                <span class="rail-link-text"><strong>VODKA GTX 10</strong><small>Project on GitHub</small></span>
+              </button>
+              <button type="button" class="rail-link issues" data-action="open-link" data-link="issues" title="Report a problem on GitHub">
                 <span class="rail-link-icon">${icons.chat}</span>
-                <span class="rail-link-text"><strong>Join Fluxer</strong><small>VODKA community</small></span>
+                <span class="rail-link-text"><strong>Report a problem</strong><small>GitHub issues</small></span>
               </button>
-              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="Support VODKA on Ko-fi">
-                <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>Support VODKA</strong><small>Buy me a Ko-fi</small></span>
-              </button>
+              <button type="button" class="rail-credit" data-action="open-link" data-link="upstream">Based on VODKA by skuza</button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (GitHub, mirror git.gtahub.st)">
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates on GitHub">
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">Check updates</span>
             </button>
@@ -4461,6 +4413,9 @@ async function main(): Promise<void> {
           setNotice(process.message, process.failed)
         }
         if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'shaders' && !process.failed && process.message !== 'Operation canceled') {
+          void recordShaderStamp()
+        }
       }
       updateChrome()
     }),
@@ -4510,6 +4465,7 @@ async function main(): Promise<void> {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }
 
+  void refreshShaderStale()
   const readyChecked = refreshReady()
   if (afterWizard === 'play') void readyChecked.then(() => launchProcess('play'))
   void refreshSettings()

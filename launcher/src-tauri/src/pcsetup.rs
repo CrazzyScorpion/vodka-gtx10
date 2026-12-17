@@ -440,12 +440,15 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
     }
+    Some(hags_check(reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d))))
+}
+
+fn hags_check(mode: Option<u32>) -> Check {
     let title = "Hardware-accelerated GPU scheduling";
-    let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
-    Some(match mode {
-        Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
-        _ => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-    })
+    match mode {
+        Some(2) => Check::new("hags", title, Status::Ok, "On."),
+        _ => Check::new("hags", title, Status::Info, "Off.").fix("Turn on", true, true),
+    }
 }
 
 /// Files of the game dump whose absence the title asserts on.
@@ -666,6 +669,15 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// The checks the GTX 10 edition shows: the wizard already checked the card, driver,
+/// memory and disk.
+const GTX_CHECKS: &[&str] = &["pagefile", "hags", "nvprofile", "gpupref", "shaders"];
+
+fn gtx_checks(mut checks: Vec<Check>) -> Vec<Check> {
+    checks.retain(|check| GTX_CHECKS.contains(&check.id));
+    checks
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
@@ -683,7 +695,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
-    checks
+    gtx_checks(checks)
 }
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
@@ -864,6 +876,26 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     }
     let copied = copy_tree(&from, &to).context("Copying the saves")?;
     Ok(format!("Imported {copied} save files.{note}"))
+}
+
+#[cfg(test)]
+mod gtx_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_gtx_checks_are_kept() {
+        let all = ["gpu", "driver", "preset", "pagefile", "nvprofile", "gpupref", "hags", "game", "shaders", "controllers", "memory"]
+            .map(|id| Check::new(id, "t", Status::Ok, "d"));
+        let kept: Vec<_> = gtx_checks(Vec::from(all)).iter().map(|c| c.id).collect();
+        assert_eq!(kept, ["pagefile", "nvprofile", "gpupref", "hags", "shaders"]);
+    }
+
+    #[test]
+    fn hags_is_not_about_dlss() {
+        let check = hags_check(None);
+        assert!(!check.detail.contains("DLSS"), "{}", check.detail);
+        assert_eq!(check.fix, Some("Turn on"));
+    }
 }
 
 #[cfg(test)]

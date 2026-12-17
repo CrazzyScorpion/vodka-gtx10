@@ -261,9 +261,50 @@ select:disabled {
   transition: background 120ms ease;
 }
 
-.rail-link.kofi {
+.rail-link.project {
+  --link-bg: #2f3a4a;
+  --link-hi: #3b4960;
+}
+
+.rail-link.issues {
   --link-bg: #1e9fd6;
   --link-hi: #2db2ea;
+}
+
+.rail-credit {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-subtle);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rail-credit:hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+
+.maintenance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.maintenance-actions .btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.maintenance-note {
+  margin: 10px 0 0;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .rail-link:hover {
